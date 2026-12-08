@@ -26,7 +26,12 @@ uint64_t fake_last_sync = 0;
 uint64_t fake_startup_at = 0;
 bool fake_radio_standby = false;
 bool fake_cpu_standby = false;
+bool reject_cpu_resume = false;
+bool fake_reboot_standby = false;
+void standby_reboot::set_standby(bool standby) { fake_reboot_standby = standby; }
 esp_err_t node_power::set_standby(bool standby) {
+  if (!standby && reject_cpu_resume)
+    return ESP_FAIL;
   fake_cpu_standby = standby;
   return ESP_OK;
 }
@@ -2225,12 +2230,18 @@ void test_standby_blanks_and_recovers() {
   fake_now += 10000;
   slave.slave_step(fake_now);
   assert(slave.standby && fake_radio_standby && fake_cpu_standby && !slave.local);
+  assert(fake_reboot_standby);
   assert(output.shown.r == 0 && output.shown.g == 0 && output.shown.b == 0);
   slave.playback_step(fake_now);
   assert(output.shown.r == 0 && output.shown.g == 0 && output.shown.b == 0);
   fake_last_sync = ++fake_now;
+  reject_cpu_resume = true;
+  slave.slave_step(fake_now);
+  assert(slave.standby && fake_reboot_standby); // Failed wake retains the idle period.
+  reject_cpu_resume = false;
   slave.slave_step(fake_now);
   assert(!slave.standby && !fake_radio_standby && !fake_cpu_standby && !slave.local);
+  assert(!fake_reboot_standby);
   assert(output.shown.r == 0 && output.shown.g == 0 && output.shown.b == 0);
   fake_mesh_master = true;
   fake_last_sync = 0;

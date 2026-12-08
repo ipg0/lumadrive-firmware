@@ -2,9 +2,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <esp_log.h>
 
 ws2812_lighting_driver::~ws2812_lighting_driver() {
-  deinit();
+  // Never free a payload which a channel that failed to stop can still read.
+  if (deinit() != ESP_OK)
+    return;
   std::free(_pixels);
   std::free(_wire_pixels);
 }
@@ -14,6 +17,11 @@ esp_err_t ws2812_lighting_driver::reserve_layout_pixels(uint32_t source, size_t 
     return ESP_ERR_INVALID_ARG;
   if (count <= _capacity)
     return ESP_OK;
+  if (_transmission_pending) {
+    const auto error = recover_transmission();
+    if (error != ESP_OK)
+      return error;
+  }
   auto* pixels = static_cast<color*>(std::calloc(count, sizeof(color)));
   auto* wire = static_cast<uint8_t*>(std::calloc(count, 3));
   if (!pixels || !wire) {
@@ -53,8 +61,10 @@ esp_err_t ws2812_lighting_driver::init() {
   encoder.callback = encode_pixels;
   encoder.min_chunk_size = 1;
   error = rmt_new_simple_encoder(&encoder, &_encoder);
-  if (error == ESP_OK)
+  if (error == ESP_OK) {
     error = rmt_enable(_channel);
+    _channel_enabled = error == ESP_OK;
+  }
   if (error != ESP_OK) {
     deinit();
     return error;
@@ -65,9 +75,15 @@ esp_err_t ws2812_lighting_driver::init() {
 
 esp_err_t ws2812_lighting_driver::deinit() {
   if (_channel) {
-    if (_ready && !_standby)
-      rmt_disable(_channel);
-    rmt_del_channel(_channel);
+    if (_channel_enabled) {
+      const auto error = rmt_disable(_channel);
+      if (error != ESP_OK)
+        return error;
+      _channel_enabled = false;
+    }
+    const auto error = rmt_del_channel(_channel);
+    if (error != ESP_OK)
+      return error;
     _channel = nullptr;
   }
   if (_encoder) {
@@ -76,6 +92,7 @@ esp_err_t ws2812_lighting_driver::deinit() {
   }
   _ready = false;
   _standby = false;
+  _transmission_pending = false;
   return ESP_OK;
 }
 
@@ -91,8 +108,10 @@ esp_err_t ws2812_lighting_driver::set_standby(bool standby) {
       return err;
   }
   const auto err = standby ? rmt_disable(_channel) : rmt_enable(_channel);
-  if (err == ESP_OK)
+  if (err == ESP_OK) {
     _standby = standby;
+    _channel_enabled = !standby;
+  }
   return err;
 }
 
@@ -110,16 +129,53 @@ esp_err_t ws2812_lighting_driver::fill(alpha_color value) {
 esp_err_t ws2812_lighting_driver::show() {
   if (!_ready || _standby)
     return ESP_ERR_INVALID_STATE;
+  if (_transmission_pending || !_channel_enabled) {
+    const auto error = recover_transmission();
+    if (error != ESP_OK)
+      return error;
+  }
   for (size_t i = 0; i < _capacity; ++i) {
     _wire_pixels[i * 3] = uint16_t(_pixels[i].g) * _brightness / 255;
     _wire_pixels[i * 3 + 1] = uint16_t(_pixels[i].r) * _brightness / 255;
     _wire_pixels[i * 3 + 2] = uint16_t(_pixels[i].b) * _brightness / 255;
   }
   rmt_transmit_config_t config = {};
+  config.flags.queue_nonblocking = true;
+  _transmission_pending = true;
   auto error = rmt_transmit(_channel, _encoder, _wire_pixels, _capacity * 3, &config);
   if (error == ESP_OK)
-    error = rmt_tx_wait_all_done(_channel, -1);
+    // 28.8 us/pixel plus reset; allow 100 ms for scheduler and flash latency.
+    error = rmt_tx_wait_all_done(_channel, int((_capacity * 29 + 999) / 1000 + 100));
+  if (error == ESP_OK)
+    _transmission_pending = false;
+  else {
+    ESP_LOGW("ws2812", "RMT transmission failed: %s; resetting channel", esp_err_to_name(error));
+    recover_transmission();
+  }
   return error;
+}
+
+esp_err_t ws2812_lighting_driver::recover_transmission() {
+  if (_transmission_pending) {
+    if (_channel_enabled) {
+      const auto error = rmt_disable(_channel);
+      if (error != ESP_OK)
+        return error;
+      _channel_enabled = false;
+    }
+    // disable stops the transmitter and returns its transaction to the completion queue.
+    const auto error = rmt_tx_wait_all_done(_channel, 0);
+    if (error != ESP_OK)
+      return error;
+    _transmission_pending = false;
+  }
+  if (!_channel_enabled && !_standby) {
+    const auto error = rmt_enable(_channel);
+    if (error != ESP_OK)
+      return error;
+    _channel_enabled = true;
+  }
+  return ESP_OK;
 }
 
 size_t ws2812_lighting_driver::encode_pixels(const void* data, size_t size, size_t written,

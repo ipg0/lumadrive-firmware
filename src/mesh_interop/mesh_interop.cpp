@@ -59,11 +59,19 @@ void mesh_interop::heartbeat_timer_cb(void* arg) {
   mesh_interop& interop = mesh_interop::instance();
 
   const int64_t now = esp_timer_get_time();
+  interop.expire_discovery(now);
   if (now - interop._startup_at < STARTUP_WAKE_US)
     interop.send_heartbeats();
   else if (now - interop._last_periodic_heartbeat >= MESH_INTEROP_HEARTBEAT_INTERVAL_US) {
     interop.send_heartbeats();
     interop._last_periodic_heartbeat = now;
+  }
+  // Repeat a full wake burst for missing nodes, covering every 200 ms RX window.
+  if (now - interop._startup_at >= STARTUP_WAKE_US) {
+    if (now - interop._last_recovery_burst >= 10000000)
+      interop._last_recovery_burst = now;
+    if (interop._last_recovery_burst && now - interop._last_recovery_burst < STARTUP_WAKE_US)
+      interop.send_heartbeats(true);
   }
   if (interop.is_discovery_mode() &&
       now - interop._last_discovery_broadcast >= MESH_INTEROP_HEARTBEAT_INTERVAL_US) {
@@ -180,12 +188,16 @@ esp_err_t mesh_interop::set_standby_radio(bool standby) {
   return err;
 }
 
-void mesh_interop::finish_discovery_timer_cb(void* arg) {
-  mesh_interop::instance().finish_discovery();
+void mesh_interop::expire_discovery(int64_t now) {
+  std::lock_guard<std::mutex> lock(_state_mutex);
+  if (_discovery_mode && now >= _discovery_started_at &&
+      now - _discovery_started_at >= MESH_INTEROP_MASTER_DISCOVERY_TIMEOUT_US)
+    finish_discovery_impl();
 }
 
 esp_err_t mesh_interop::start_discovery_impl() {
   this->_discovery_mode = true;
+  _discovery_started_at = esp_timer_get_time();
 
   const esp_err_t clear_err = this->clear_saved_state();
   if (clear_err != ESP_OK) {
@@ -200,17 +212,6 @@ esp_err_t mesh_interop::start_discovery_impl() {
     this->_state.is_configured = false;
     this->_state.nodes_count = 0;
 
-    const esp_timer_create_args_t finish_discovery_timer_args = {
-        .callback = &mesh_interop::finish_discovery_timer_cb,
-        .arg = nullptr,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "finish_discovery_timer",
-        .skip_unhandled_events = true,
-    };
-    esp_timer_handle_t finish_discovery_timer;
-    ESP_ERROR_CHECK(esp_timer_create(&finish_discovery_timer_args, &finish_discovery_timer));
-    ESP_ERROR_CHECK(
-        esp_timer_start_once(finish_discovery_timer, MESH_INTEROP_MASTER_DISCOVERY_TIMEOUT_US));
   } else {
     this->_state.is_configured = false;
   }
@@ -282,17 +283,22 @@ void mesh_interop::broadcast_discover() {
   }
 }
 
-void mesh_interop::send_heartbeats() {
+void mesh_interop::send_heartbeats(bool recovering_only) {
   // Take a snapshot so discovery and subscription cannot change the list while sending.
   if (!global_config::instance().is_master_node())
     return; // only master node should send heartbeat
 
   mesh_interop_state_t state{};
+  int64_t synced[MESH_INTEROP_SLAVE_NODES_MAX]{};
   {
     std::lock_guard<std::mutex> lock(_state_mutex);
     state = _state;
+    memcpy(synced, _node_last_synced_at, sizeof(synced));
   }
+  const auto now = esp_timer_get_time();
   for (size_t i = 0; i < state.nodes_count; i++) {
+    if (recovering_only && synced[i] && now >= synced[i] && now - synced[i] < 4000000)
+      continue;
     const auto& slave_node = state.nodes[i];
 
     mesh_interop_frame<mesh_interop_frame_type::HEARTBEAT> heartbeat_frame(slave_node.mac);
@@ -301,8 +307,6 @@ void mesh_interop::send_heartbeats() {
       ESP_LOGE("mesh_interop", "Failed to send heartbeat frame to slave node %u: %s", i,
                esp_err_to_name(send_err));
     }
-
-    // TODO: reply timeouts & track missing nodes
   }
 }
 

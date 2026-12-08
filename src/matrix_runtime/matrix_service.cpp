@@ -16,6 +16,7 @@
 #include "../master_clock_manager/master_clock_manager.hpp"
 #include "../mesh_interop/mesh_interop.hpp"
 #include "../node_power/node_power.hpp"
+#include "../standby_reboot/standby_reboot.hpp"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -2690,6 +2691,7 @@ public:
     const auto last_sync = uint64_t(clock.last_sync_at());
     const auto mesh = mesh_interop::instance().get_state();
     if (mesh.is_discovery_mode) {
+      standby_reboot::set_standby(false);
       if (standby) {
         const auto err = node_power::set_standby(false);
         if (err != ESP_OK) {
@@ -2731,9 +2733,10 @@ public:
     const auto last_contact =
         waiting_for_discovery_sync ? slave_started_at : (last_sync ? last_sync : slave_started_at);
     if (!standby && now >= last_contact && now - last_contact >= STANDBY_TIMEOUT_US) {
+      standby = true;
+      standby_reboot::set_standby(true);
       reset_slave_playback();
       standby_last_sync = last_sync;
-      standby = true;
       auto err = mesh_interop::instance().set_standby_radio(true);
       if (err != ESP_OK)
         ESP_LOGW("matrix", "Unable to enable standby radio: %s", esp_err_to_name(err));
@@ -2759,6 +2762,7 @@ public:
         ESP_LOGW("matrix", "Unable to wake radio: %s", esp_err_to_name(err));
         return;
       }
+      standby_reboot::set_standby(false);
       standby = false;
       session = 0; // Force a fresh HELLO and snapshot, even for the same controller session.
       ESP_LOGI("matrix", "Controller heartbeat received; recovering playback");

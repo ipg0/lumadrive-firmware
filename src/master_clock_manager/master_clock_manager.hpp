@@ -8,7 +8,7 @@ class master_clock_manager {
   friend class mesh_interop_frame<mesh_interop_frame_type::HEARTBEAT>;
 
 public:
-  static master_clock_manager &instance() {
+  static master_clock_manager& instance() {
     static master_clock_manager instance;
     return instance;
   }
@@ -25,11 +25,12 @@ protected:
   void synchronize(int64_t, int64_t received_at_us, uint64_t session);
 
 private:
-  static constexpr const char *TAG = "master_clock_manager";
+  static constexpr const char* TAG = "master_clock_manager";
   std::mutex _clock_mutex;
   int64_t _master_clock_offset_us;
   int64_t _last_sync_absolute_time_us;
   int64_t _last_master_timestamp = 0;
+  int64_t _candidate_master_timestamp = 0, _candidate_received_at = 0;
   uint64_t _session;
   uint64_t _retired_sessions[4]{};
   size_t _retired_index = 0;

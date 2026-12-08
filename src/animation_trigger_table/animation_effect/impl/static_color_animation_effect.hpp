@@ -1,37 +1,21 @@
 #pragma once
 
-#include "../animation_effect.hpp"
+#include "animation_interpolation.hpp"
 #include <new>
 
 template <>
 class animation_effect_instance<animation_effect_type::STATIC_COLOR>
-    : public animation_effect_instance_base {
+    : public timed_animation_effect_instance {
 public:
   animation_effect_instance(alpha_color color, uint32_t duration_ms)
-      : _color(color), _duration_ms(duration_ms) {}
+      : timed_animation_effect_instance(duration_ms), _color(color) {}
 
   animation_effect_type type() const override { return animation_effect_type::STATIC_COLOR; }
-
-  void start(uint32_t now_ms) override {
-    _started_at_ms = now_ms;
-    _finished = false;
-  }
-
-  void update(uint32_t now_ms) override { seek(static_cast<uint32_t>(now_ms - _started_at_ms)); }
-
-  void seek(uint64_t elapsed_ms) override {
-    _finished = _duration_ms && elapsed_ms >= _duration_ms;
-  }
-
-  bool is_finished() const override { return _finished; }
 
   esp_err_t render(render_target& driver) const override { return driver.fill(_color); }
 
 private:
   alpha_color _color;
-  uint32_t _duration_ms;
-  uint32_t _started_at_ms = 0;
-  bool _finished = false;
 };
 
 template <>

@@ -12,9 +12,12 @@ namespace {
 struct strip {
   size_t symbols;
   bool enabled = false;
+  bool pending = false;
+  const uint8_t* payload = nullptr;
 };
 unsigned cpu_locks = 0, rmt_enabled = 0;
 bool reject_resume = false, reject_suspend = false;
+bool reject_completion = false, reject_transmit = false;
 size_t rmt_used = 0;
 std::vector<size_t> allocations;
 std::vector<uint8_t> last_pixels;
@@ -59,9 +62,11 @@ esp_err_t rmt_enable(rmt_channel_handle_t channel) {
   return ESP_OK;
 }
 esp_err_t rmt_disable(rmt_channel_handle_t channel) {
+  auto* s = static_cast<strip*>(channel);
+  if (s->pending)
+    assert(!memcmp(s->payload, last_pixels.data(), last_pixels.size()));
   if (reject_suspend)
     return ESP_ERR_NO_MEM;
-  auto* s = static_cast<strip*>(channel);
   assert(s->enabled);
   s->enabled = false;
   --rmt_enabled;
@@ -87,7 +92,14 @@ esp_err_t esp_pm_configure(const void* config) {
   assert(cpu_locks == 1 && c.light_sleep_enable && c.max_freq_mhz == 160 && c.min_freq_mhz == 40);
   return ESP_OK;
 }
-esp_err_t rmt_tx_wait_all_done(rmt_channel_handle_t, int) { return ESP_OK; }
+esp_err_t rmt_tx_wait_all_done(rmt_channel_handle_t channel, int timeout) {
+  assert(timeout >= 0 && timeout <= 160);
+  auto* s = static_cast<strip*>(channel);
+  if (s->pending && reject_completion && timeout > 0)
+    return ESP_ERR_TIMEOUT;
+  s->pending = false;
+  return ESP_OK;
+}
 esp_err_t rmt_new_simple_encoder(const rmt_simple_encoder_config_t* config,
                                  rmt_encoder_handle_t* handle) {
   *handle = new rmt_simple_encoder_config_t(*config);
@@ -98,10 +110,16 @@ esp_err_t rmt_del_encoder(rmt_encoder_handle_t handle) {
   return ESP_OK;
 }
 esp_err_t rmt_transmit(rmt_channel_handle_t channel, rmt_encoder_handle_t handle, const void* data,
-                       size_t size, const rmt_transmit_config_t*) {
+                       size_t size, const rmt_transmit_config_t* config) {
+  assert(config->flags.queue_nonblocking);
+  if (reject_transmit)
+    return ESP_ERR_INVALID_STATE;
   const auto* bytes = static_cast<const uint8_t*>(data);
   // Disabled channels may not transmit or silently reacquire the PM lock.
   assert(static_cast<strip*>(channel)->enabled);
+  assert(!static_cast<strip*>(channel)->pending);
+  static_cast<strip*>(channel)->pending = true;
+  static_cast<strip*>(channel)->payload = bytes;
   last_pixels.assign(bytes, bytes + size);
   const auto& encoder = *static_cast<rmt_simple_encoder_config_t*>(handle);
   // Exercise byte boundaries and a reset symbol deferred to the next chunk.
@@ -201,6 +219,24 @@ int main() {
          ESP_ERR_INVALID_ARG);
   assert(led_strip_driver->reserve_layout_pixels(1, 10) == ESP_ERR_INVALID_ARG);
   assert(led_strip_driver->get_pixel_count() == 120);
+  reject_completion = true;
+  assert(led_strip_driver->show() == ESP_ERR_TIMEOUT);
+  reject_completion = false;
+  assert(led_strip_driver->show() == ESP_OK && rmt_enabled == 1);
+  assert(allocations.size() == initial_allocations); // Recovery retains channel and encoder.
+  reject_completion = true;
+  reject_suspend = true;
+  assert(led_strip_driver->show() == ESP_ERR_TIMEOUT);
+  led_strip_driver->set_pixel(0, alpha_color(color(100, 110, 120)));
+  assert(led_strip_driver->show() == ESP_ERR_NO_MEM); // Pending wire bytes were not overwritten.
+  assert(led_strip_driver->reserve_layout_pixels(0, 121) == ESP_ERR_NO_MEM);
+  assert(led_strip_driver->get_pixel_count() == 120);
+  reject_completion = reject_suspend = false;
+  assert(led_strip_driver->show() == ESP_OK);
+  reject_transmit = true;
+  assert(led_strip_driver->show() == ESP_ERR_INVALID_STATE);
+  reject_transmit = false;
+  assert(led_strip_driver->show() == ESP_OK);
   assert(node_power::init(true) == ESP_OK && cpu_locks == 0); // Masters keep existing policy.
   assert(node_power::init(false) == ESP_OK && cpu_locks == 1);
   reject_suspend = true;

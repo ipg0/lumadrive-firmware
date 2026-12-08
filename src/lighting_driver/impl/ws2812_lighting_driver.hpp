@@ -46,6 +46,9 @@ public:
 
 private:
   bool _standby = false;
+  bool _channel_enabled = false;
+  bool _transmission_pending = false;
+  esp_err_t recover_transmission();
   static size_t IRAM_ATTR encode_pixels(const void* data, size_t size, size_t written,
                                         size_t available, rmt_symbol_word_t* symbols, bool* done,
                                         void*);

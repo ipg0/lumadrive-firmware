@@ -29,7 +29,7 @@ public:
     mesh_interop_node_result_t nodes[MESH_INTEROP_SLAVE_NODES_MAX];
   } mesh_interop_state_result_t;
 
-  static mesh_interop &instance() {
+  static mesh_interop& instance() {
     static mesh_interop instance;
     return instance;
   }
@@ -65,7 +65,7 @@ private:
     mesh_interop_node_t nodes[MESH_INTEROP_SLAVE_NODES_MAX];
   } mesh_interop_state_t;
 
-  static constexpr const char *TAG = "mesh_interop";
+  static constexpr const char* TAG = "mesh_interop";
   std::mutex _state_mutex;
   bool _discovery_mode;
   mesh_interop_state_t _state;
@@ -73,10 +73,13 @@ private:
   int64_t _startup_at = 0;
   int64_t _last_periodic_heartbeat = 0;
   int64_t _last_discovery_broadcast = 0;
+  int64_t _discovery_started_at = 0;
+  int64_t _last_recovery_burst = 0;
   void (*_mesh_state_cb)();
 
   void broadcast_discover();
-  void send_heartbeats();
+  void send_heartbeats(bool recovering_only = false);
+  void expire_discovery(int64_t now);
   bool is_interop_configured();
   esp_err_t load_state();
   esp_err_t save_state();
@@ -87,10 +90,8 @@ private:
   bool master_node_matches_impl(const uint8_t mac[ESP_NOW_ETH_ALEN]);
   esp_err_t start_discovery_impl();
   esp_err_t finish_discovery_impl();
-  static void heartbeat_timer_cb(void *);
-  static void finish_discovery_timer_cb(void *);
-  static void handle_esp_now_recv(const esp_now_recv_info_t *, const uint8_t *,
-                                  int);
+  static void heartbeat_timer_cb(void*);
+  static void handle_esp_now_recv(const esp_now_recv_info_t*, const uint8_t*, int);
   void notify_mesh_state_cb();
 
   mesh_interop();

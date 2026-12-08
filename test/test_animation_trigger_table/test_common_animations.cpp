@@ -587,7 +587,31 @@ void test_fill_effect() {
   assert(driver.values[0].alpha == 0 && driver.values[1].alpha == 128 &&
          driver.values[2].alpha == 128 && driver.values[3].alpha == 0);
 }
+void test_accumulated_time_across_millisecond_wrap() {
+  periodic_animation_options options;
+  options.primary = alpha_color(color(255, 0, 0), 255);
+  options.duty_percent = 50;
+  effect_owner effect(
+      animation_effect_descriptor<animation_effect_type::BLINK>(options).create_instance());
+  animation_test_driver driver;
+  effect->start(0);
+  effect->update(UINT32_MAX - 100);
+  effect->update(100); // Real elapsed is 2^32 + 100 ms: phase 396, not 100.
+  effect->update(300); // Phase 596 should be off; the old implementation was on.
+  driver.clear();
+  assert(effect->render(driver) == ESP_OK && driver.values[0].alpha == 0);
+
+  effect_owner finite(animation_effect_descriptor<animation_effect_type::STATIC_COLOR>(
+                          alpha_color(color(255, 0, 0)), UINT32_MAX - 5)
+                          .create_instance());
+  finite->start(0);
+  finite->update(UINT32_MAX - 10);
+  assert(!finite->is_finished());
+  finite->update(5);
+  assert(finite->is_finished());
+}
 int main() {
+  test_accumulated_time_across_millisecond_wrap();
   test_fill_effect();
   test_multi_color_gradient();
   test_keyframe_segments_and_ownership();

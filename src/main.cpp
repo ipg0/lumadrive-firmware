@@ -9,6 +9,7 @@
 #include "ota_update/ota_update.hpp"
 #include "ota_update/mesh_ota.hpp"
 #include "node_power/node_power.hpp"
+#include "standby_reboot/standby_reboot.hpp"
 #include <esp_err.h>
 #include <esp_log.h>
 
@@ -25,6 +26,7 @@ void app_main() {
   }
   global_config::instance();
   ESP_ERROR_CHECK(node_power::init(global_config::instance().is_master_node()));
+  ESP_ERROR_CHECK(standby_reboot::init(global_config::instance().is_master_node()));
   master_clock_manager::instance();
   ESP_ERROR_CHECK(ota_update::init());
   ESP_ERROR_CHECK(mesh_ota::init());
