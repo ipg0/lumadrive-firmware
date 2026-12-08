@@ -11,9 +11,11 @@ bool partition_present = false, fail_init = false, fail_set = false, fail_commit
 esp_reset_reason_t simulated_reset = ESP_RST_SW;
 bool invalid_remote_snapshot = false;
 unsigned writes = 0, commits = 0, erases = 0, writable_opens = 0;
+uint8_t paired_nodes = 0;
 std::map<std::string, std::vector<uint8_t>> flash;
 } // namespace
 int64_t esp_timer_get_time() { return clock_us; }
+uint32_t esp_random() { return 12345; }
 esp_reset_reason_t esp_reset_reason() { return simulated_reset; }
 void esp_restart() { std::abort(); }
 const esp_partition_t* esp_partition_find_first(int, int, const char* label) {
@@ -61,7 +63,15 @@ esp_err_t nvs_erase_all(nvs_handle_t) {
 void nvs_close(nvs_handle_t) {}
 global_config::global_config() : _master_node(true) {}
 mesh_interop::mesh_interop() {}
-mesh_interop::mesh_interop_state_result_t mesh_interop::get_state() { return {}; }
+mesh_interop::mesh_interop_state_result_t mesh_interop::get_state() {
+  mesh_interop_state_result_t result{};
+  result.nodes_count = paired_nodes;
+  for (uint8_t i = 0; i < paired_nodes; ++i) {
+    result.nodes[i].mac[0] = 2;
+    result.nodes[i].mac[5] = i + 1;
+  }
+  return result;
+}
 bool mesh_interop::slave_node_exists(const uint8_t*) { return true; }
 bool mesh_interop::master_node_matches(const uint8_t*) { return true; }
 esp_err_t esp_now_send(const uint8_t* mac, const uint8_t* bytes, size_t size) {
@@ -261,10 +271,11 @@ int main() {
   stale.generation = connection_generation;
   process(stale);
   assert(erases == erased_before + 1);
-  cache = static_cast<cache_entry*>(calloc(16, sizeof(cache_entry)));
   live.master = true;
+  assert(!cache && !cache_capacity && !peer_cache(node, true));
+  paired_nodes = 1;
   auto* cached_peer = peer_cache(node, true);
-  assert(cached_peer);
+  assert(cached_peer && cache_capacity == 1);
   observe_boot(*cached_peer, 42);
   mesh_interop_DiagnosticSnapshot old_summary = mesh_interop_DiagnosticSnapshot_init_zero;
   old_summary.schema_version = 1;
@@ -291,14 +302,31 @@ int main() {
   assert(decode(mesh_interop_DiagnosticSnapshot_fields, old_summary, cached_response.data.bytes,
                 cached_response.data.size) &&
          old_summary.boot_id == 42);
+  paired_nodes = 4;
+  diagnostic_free_heap = 17000;
+  cached_peer = peer_cache(node, true);
+  assert(cached_peer && cache_capacity == 1 && cached_peer->boot_id == 43);
+  diagnostic_free_heap = 100000;
+  cached_peer = peer_cache(node, true);
+  assert(cached_peer && cache_capacity == 4 && cached_peer->boot_id == 43 &&
+         cached_peer->previous_size);
+  assert(!memcmp(cached_peer->previous_summary, cached_response.data.bytes,
+                 cached_peer->previous_size));
   free(cache);
   cache = nullptr;
+  cache_capacity = 0;
   pending_incident = (uint32_t(ESP_RST_SW) << 16) | RMT_FAILED;
   incident_boot = incident_id = live.boot_id;
   checkpoint(RMT_FAILED);
   simulated_reset = ESP_RST_TASK_WDT;
   load_retained();
   assert((pending_incident >> 16) == ESP_RST_TASK_WDT && previous.application_reason == UNKNOWN);
+  assert(init_transport() == ESP_ERR_INVALID_STATE);
+  assert(init(true) == ESP_OK && !incoming && !replies && !transport_ready);
+  assert(init_transport() == ESP_OK && incoming && replies && transport_ready && !cache);
+  vQueueDelete(incoming);
+  vQueueDelete(replies);
+  incoming = replies = nullptr;
   printf("Diagnostics backend: absent/full/error, zero ordinary writes, set/commit charges, RTC "
          "limiter, dedup/wrap/CRC, concurrent counters and %zu-byte summary passed.\n",
          size);

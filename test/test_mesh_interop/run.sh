@@ -10,4 +10,8 @@ trap 'rm -f -- "$test_binary"' EXIT
   src/mesh_interop/mesh_interop_frame/mesh_interop_frame.cpp \
   src/mesh_interop/mesh_interop_frame/impl/*.cpp \
   src/master_clock_manager/master_clock_manager.cpp -o "$test_binary"
-"$test_binary"
+"$test_binary" 16
+"$test_binary" 4
+"$test_binary" 4 pressed
+"$test_binary" 34
+"$test_binary" 255

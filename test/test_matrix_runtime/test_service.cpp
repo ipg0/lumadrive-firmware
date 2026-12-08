@@ -6,8 +6,10 @@
 #undef main
 static bool reject_definition_allocation = false;
 static bool reject_player_allocation = false;
+static bool reject_runtime_arrays = false;
 static bool reject_test_allocation(size_t size) {
-  return (reject_definition_allocation && size == sizeof(matrix::animation_definitions)) ||
+  return reject_runtime_arrays ||
+         (reject_definition_allocation && size == sizeof(matrix::animation_definitions)) ||
          (reject_player_allocation && size == sizeof(matrix::player));
 }
 #pragma GCC diagnostic push
@@ -129,6 +131,14 @@ namespace connected_lighting_drivers {
 esp_err_t fake_status = ESP_OK;
 uint64_t fake_gpio_mask = (1ULL << 12) | (1ULL << 13) | (1ULL << 14) | (1ULL << 35);
 uint64_t fake_inverted_mask = 0;
+uint8_t fake_discovery_pin = hardware_config::DEFAULT_DISCOVERY_PIN;
+uint64_t fake_label_mask = 0;
+std::array<uint16_t, 40> fake_display_numbers{};
+uint8_t discovery_pin() { return fake_discovery_pin; }
+uint16_t gpio_display_number(uint32_t pin) {
+  return pin < 40 && (fake_label_mask & (1ULL << pin)) ? fake_display_numbers[pin]
+                                                       : hardware_config::DEFAULT_DISPLAY_NUMBER;
+}
 esp_err_t status() { return fake_status; }
 driver_resolver configured_resolver = resolve;
 rgb_lighting_driver* find(uint32_t id) { return configured_resolver(id); }
@@ -1066,16 +1076,25 @@ void test_provisioned_gpio_inventory() {
   configure_node(master, true);
   configure_node(slave, false);
   connected_lighting_drivers::fake_gpio_mask = (1ULL << 13) | (1ULL << 35);
+  connected_lighting_drivers::fake_label_mask = (1ULL << 13) | (1ULL << 35);
+  connected_lighting_drivers::fake_display_numbers[13] = 1;
+  connected_lighting_drivers::fake_display_numbers[35] = 2;
+  slave.gpio_stream = 100;
+  master.peers[master.find_peer(slave_mac)].gpio_stream = 100;
   slave.send_inventory(master_mac);
   bool drop = false;
   deliver(master, slave, drop);
   assert(master.peer_count == 1 && master.peers[0].catalog_known);
   assert(master.peers[0].gpio_mask == ((1ULL << 13) | (1ULL << 35)));
   assert(!strcmp(master.peers[0].firmware_version, "test-version"));
+  assert(master.peers[0].gpio_label_mask == ((1ULL << 13) | (1ULL << 35)));
+  assert(master.peers[0].gpio_display_numbers[13] == 1 &&
+         master.peers[0].gpio_display_numbers[35] == 2);
   // Repeated inventories are idempotent.
   slave.send_inventory(master_mac);
   const auto legacy = network.front().bytes;
-  auto malformed = network.back().bytes;
+  auto malformed = network.front().bytes;
+  auto labels = network.back().bytes;
   network.clear();
   packet received{};
   memcpy(received.mac, slave_mac, 6);
@@ -1089,9 +1108,31 @@ void test_provisioned_gpio_inventory() {
   memcpy(received.data, malformed.data(), malformed.size());
   master.handle_radio(received, fake_now + 1);
   assert(!strcmp(master.peers[0].firmware_version, "test-version"));
+  assert(labels[5] == w::INPUT_LABELS);
+  // Neither an old boot stream nor a duplicate display number may replace labels.
+  labels[w::HEADER_SIZE + 8] = 99;
+  received.size = labels.size();
+  memcpy(received.data, labels.data(), labels.size());
+  master.handle_radio(received, fake_now + 2);
+  assert(master.peers[0].gpio_display_numbers[35] == 2);
+  labels[w::HEADER_SIZE + 8] = 100;
+  labels[w::HEADER_SIZE + 29] = 1;
+  memcpy(received.data, labels.data(), labels.size());
+  master.handle_radio(received, fake_now + 3);
+  assert(master.peers[0].gpio_display_numbers[35] == 2);
+  connected_lighting_drivers::fake_label_mask = 0;
+  slave.send_inventory(master_mac);
+  deliver(master, slave, drop);
+  assert(!master.peers[0].gpio_label_mask); // Re-provisioning can also remove all aliases.
   assert(!service::valid_input(12) && service::valid_input(13) && service::valid_input(35));
   connected_lighting_drivers::fake_gpio_mask =
       (1ULL << 12) | (1ULL << 13) | (1ULL << 14) | (1ULL << 35);
+  connected_lighting_drivers::fake_gpio_mask |= 1ULL << 16;
+  assert(!service::valid_input(16));
+  connected_lighting_drivers::fake_discovery_pin = 4;
+  assert(service::valid_input(16));
+  connected_lighting_drivers::fake_discovery_pin = 16;
+  connected_lighting_drivers::fake_gpio_mask &= ~(1ULL << 16);
   network.clear();
 }
 void test_remote_gpio_source_only_and_replacement() {
@@ -1931,6 +1972,9 @@ void test_matrix_editor_service() {
   service master, slave;
   configure_node(master, true);
   configure_node(slave, false);
+  connected_lighting_drivers::fake_label_mask = (1ULL << 12) | (1ULL << 13);
+  connected_lighting_drivers::fake_display_numbers[12] = 1;
+  connected_lighting_drivers::fake_display_numbers[13] = 0;
   auto c = fixture();
   c.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
   c.effects[0].duration_ms = 0;
@@ -1940,6 +1984,8 @@ void test_matrix_editor_service() {
   upload(master, c, 101);
   cycles(master, slave, 200);
   strcpy(fake_app_description.version, "node-build-2");
+  slave.gpio_stream = 77;
+  master.peers[master.find_peer(slave_mac)].gpio_stream = 77;
   slave.send_inventory(master_mac);
   bool drop = false;
   deliver(master, slave, drop);
@@ -1969,7 +2015,11 @@ void test_matrix_editor_service() {
            node.gpios + node.gpios_count);
     assert(std::find(node.gpios, node.gpios + node.gpios_count, 19) ==
            node.gpios + node.gpios_count);
+    assert(node.gpio_labels_count == 2 && node.gpio_labels[0].gpio == 12 &&
+           node.gpio_labels[0].display_number == 1 && node.gpio_labels[1].gpio == 13 &&
+           node.gpio_labels[1].display_number == 0);
   }
+  connected_lighting_drivers::fake_label_mask = 0;
   auto update = std::make_unique<mesh_interop_MatrixUpdate>();
   update->master_session = 10;
   update->expected_revision = 2;
@@ -2386,7 +2436,7 @@ void test_six_driver_inventory_and_independent_remote_leds() {
   assert(six_outputs[5].shown[1].g == 220 && six_outputs[5].shown[1].r == 0);
   network.clear();
   slave.send_inventory(master_mac);
-  assert(network.size() == 1 &&
+  assert(network.size() == 2 &&
          network.front().bytes.size() ==
              w::HEADER_SIZE + 18 + 12 * 12 + strlen(fake_app_description.version));
   auto frame = network.front().bytes;
@@ -2603,9 +2653,89 @@ void test_missing_provisioning_reports_error() {
   assert(strstr(master.state.error, "configuration") && strstr(slave.state.error, "configuration"));
   connected_lighting_drivers::fake_status = ESP_OK;
 }
+void test_compact_player_allocation_failures() {
+  auto definitions = definitions_for(fixture(), slave_mac, 10, 20);
+  player active(resolve);
+  assert(active.prepare(definitions));
+  const auto original = active.definition_bytes();
+  for (uint32_t i = 0; i < 8; ++i) {
+    auto command = start(1000000 + i);
+    command.sequence = UINT32_MAX - i;
+    assert(active.enqueue(command));
+  }
+  reject_runtime_arrays = true;
+  assert(!active.enqueue(start(2000000))); // Growing the small queue can fail without losing it.
+  auto snapshot = active.snapshot(active.definitions(), 123, 0);
+  assert(snapshot.pending_count == 8 && snapshot.pending[7].sequence == UINT32_MAX - 7);
+  assert(!active.prepare(definitions)); // A failed new layer array preserves the old player.
+  assert(active.definition_bytes() == original);
+  assert(active.snapshot(active.definitions(), 123, 0).pending_count == 8);
+  auto expanded = snapshot;
+  expanded.pending_count = 9;
+  expanded.pending[8] = start(2000000);
+  assert(!active.restore(expanded));
+  assert(active.snapshot(active.definitions(), 123, 0).pending_count == 8);
+  reject_runtime_arrays = false;
+  assert(active.restore(expanded));
+  assert(active.snapshot(active.definitions(), 123, 0).pending_count == 9);
+  assert(active.tick(3000000) == ESP_OK);
+}
+static void test_lazy_peer_storage_and_command_queues() {
+  using namespace matrix_service;
+  static_assert(sizeof(service) < 8192);
+  reject_runtime_arrays = true;
+  service node; // An idle slave needs neither master peers nor command buffers.
+  assert(node.peer_count == 0);
+  assert(node.find_peer(slave_mac) == -1 && node.peer_count == 0);
+  reject_runtime_arrays = false;
+  assert(node.find_peer(slave_mac) == 0 && node.peer_count == 1);
+  auto& p = node.peers[0];
+  assert(node.peers.index_of(p) == 0);
+  peer unrelated;
+  assert(node.peers.index_of(unrelated) == -1);
+  auto command = start(1000000);
+  reject_runtime_arrays = true;
+  assert(!p.commands.push_back(command) && p.commands.empty());
+  reject_runtime_arrays = false;
+  for (uint32_t i = 0; i < 4; ++i) {
+    command.sequence = i;
+    assert(p.commands.push_back(command));
+  }
+  reject_runtime_arrays = true;
+  assert(!p.commands.push_back(command) && p.commands.size() == 4);
+  for (uint32_t i = 0; i < 4; ++i) {
+    assert(p.commands.front().sequence == i);
+    p.commands.pop_front();
+  }
+  assert(p.commands.empty());
+  // An emptied queue reuses its small allocation; moving leaves a reusable source.
+  assert(p.commands.push_back(command));
+  p.retiring_commands = std::move(p.commands);
+  assert(p.commands.empty() && p.retiring_commands.size() == 1);
+  assert(!p.commands.push_back(command));
+  reject_runtime_arrays = false;
+  for (uint32_t i = 1; i < 64; ++i) {
+    command.sequence = i;
+    assert(p.retiring_commands.push_back(command));
+  }
+  assert(!p.retiring_commands.push_back(command) && p.retiring_commands.size() == 64);
+  p.retiring_commands.clear();
+  reject_runtime_arrays = true;
+  assert(!p.retiring_commands.push_back(command)); // clear releases the allocation.
+  reject_runtime_arrays = false;
+  for (uint8_t i = 1; i < 16; ++i) {
+    const uint8_t address[6] = {i, 0, 0, 0, 0, 0};
+    assert(node.find_peer(address) == i);
+  }
+  const uint8_t overflow_address[6] = {99, 0, 0, 0, 0, 0};
+  assert(node.find_peer(overflow_address) == -1 && node.peer_count == 16);
+  assert(node.find_peer(slave_mac) == 0); // Full storage still finds existing peers.
+}
 int main() {
   matrix::test_reject_allocation = reject_test_allocation;
   matrix_core_tests_main();
+  test_compact_player_allocation_failures();
+  test_lazy_peer_storage_and_command_queues();
   matrix_service::gpio_queue = xQueueCreate(64, sizeof(matrix_service::gpio_event));
   test_animation_preview_distribution();
   test_signal_sources_share_broadcast_path();

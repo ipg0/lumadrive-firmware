@@ -56,8 +56,9 @@ private:
                                         size_t available, rmt_symbol_word_t* symbols, bool* done,
                                         void*);
   ws2812_driver_config _cfg;
+  // RGB pixels followed by one immutable per-transmission brightness byte.
+  // Both remain alive and unchanged while the RMT encoder can read them.
   color* _pixels = nullptr;
-  uint8_t* _wire_pixels = nullptr;
   size_t _capacity = 0;
   bool _ready = false;
   uint8_t _brightness = 255;

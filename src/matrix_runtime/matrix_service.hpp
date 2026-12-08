@@ -6,6 +6,8 @@
 
 namespace matrix_service {
 esp_err_t init();
+// Completed the initial configuration restore (including its temporary allocations).
+bool startup_complete();
 // Callback-safe: copies into bounded queues, never waits for transport/storage.
 bool receive(const uint8_t mac[6], const uint8_t* data, size_t size);
 bool upload(uint16_t connection, const uint8_t* data, size_t size);

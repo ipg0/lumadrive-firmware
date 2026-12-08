@@ -144,7 +144,7 @@ Reset допускается после **обоих** порогов плюс �
 освобождает резервирование и для COMPLETE/SELECTED после разрыва/бездействия.
 Перед reset пишется best-effort RTC, ожидания NVS нет.
 
-`memory_test`, `standby_test`, `soak_test` отключают maintenance. `soak_test` сохраняет
+`memory_test`, `capacity_test`, `standby_test`, `soak_test` отключают maintenance. `soak_test` сохраняет
 обычный playback без синтетической нагрузки. Никакой из этих образов не прошивался.
 
 ## RTC
@@ -235,6 +235,11 @@ Transfer state: kind в битах 16…23, phase в младших битах (
 Очереди транспорта ограничены; callback только проверяет/копирует пакет, без
 авторизации через блокирующий mesh mutex. Проверка настроенного MAC — в worker.
 Master cache — максимум 16 известных MAC, RAM; перезапуск master его теряет.
+Память кэша не выделяется при старте. Diagnostic IO создаёт его при первом
+обращении и только по числу paired nodes; при увеличении числа paired nodes
+расширяет с сохранением старых записей, до 16. На время расширения требуется
+свободная память на новый массив плюс резерв 16 KiB. При нехватке памяти старый
+кэш остаётся доступен, новые данные могут возвращаться без кэширования.
 Summary и последний запрошенный FULL сохраняют собственный возраст; offline
 не обнуляет ранее полученные данные. При смене boot_id одновременно инвалидируются
 summary/FULL, последний summary предыдущего boot сохраняется отдельно до следующей
@@ -334,7 +339,7 @@ Nanopb 0.4.91, в новом soak environment разрешилась 0.4.93; р�
 | Прочие SDK RTC sections | `.rtc.force_slow` 40 B, reserved slow 24 B |
 | Стек supervisor / IO / UART | 4096 / 8192 / 3072 B, из heap при создании |
 | Данные двух transport queues, без объектов FreeRTOS | (4 + 2) × 268 = 1608 B, из heap |
-| Master cache без FULL | 16 × 544 = 8704 B, одно optional выделение |
+| Master cache без FULL | до 16 × 544 = 8704 B; лениво, по числу paired nodes |
 | Master FULL cache | до 16 × 3072 = 49152 B, постепенно и только по запросам |
 
 Нельзя вычитать только static RAM из полного RAM и считать остаток доступным
@@ -353,9 +358,173 @@ boot/maintenance/OTA success/sleep/wake; это проверка политик�
 boot_id через FULL, одновременную инвалидацию старых summary/FULL и выдачу
 предыдущего summary с исходным возрастом. App test проверяет его архивирование.
 
+## Проверка запуска master на плате и исправление пика heap
+
+8 декабря 2026 года воспроизведён отдельный startup regression на подключённом
+ESP32 rev 3.1, hardware config `.configs/master.hpp`: две WS2812 по 60 pixels,
+один TPIC6B595 с двумя RGB, четыре входа, в pairing сохранено четыре отсутствующих
+slave. Firmware останавливалась в `nimble_port_init()` с `hci inits failed` и
+`ESP_ERROR_CHECK`, затем повторно загружалась. Это отдельный дефект запуска;
+он не устанавливает причину прежнего недельного отказа slave.
+
+Причина: до NimBLE создавались очереди и стеки диагностики, полный кэш на 16 MAC
+и matrix task; последний на втором ядре одновременно восстанавливал runtime.
+Фиксированные пулы NimBLE не помещались в оставшийся heap. Одна лишь перестановка
+BLE перед matrix прекращала abort, но оставляла гонку с выделением стеков
+диагностики: проверка на плате также обнаружила отказ allocation player 5256 B.
+Проверять только появление BLE advertising было недостаточно.
+
+Исправлена последовательность: RAM/RTC/supervisor → Wi-Fi/ESP-NOW → NimBLE →
+matrix task и завершение его первоначального restore → diagnostic IO/UART.
+Завершение restore публикуется отдельным atomic flag. Main ожидает с task delay;
+независимый supervisor уже контролирует startup deadline matrix. Ошибки restore
+завершают фазу и оставляют транспорт доступным для диагностики. UART `d` обновляет
+heap перед печатью, вместо показа только первоначального pre-radio sample.
+
+Также задан bounded профиль памяти для ESP-NOW и одного BLE peripheral connection:
+
+| Настройка | Было | Стало |
+| --- | ---: | ---: |
+| `CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM` | 10 | 4 |
+| `CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT` | 24 | 8 |
+| `CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT` | 24 | 8 |
+
+Настройки MTU, частота heartbeat, число поддерживаемых peers и предел одной BLE-связи
+сохранены. Эти параметры уменьшают одновременно удерживаемые buffer pools;
+пиковую пропускную способность с несколькими реальными slave ещё нужно проверить.
+Dynamic Wi-Fi RX/TX buffer limits этим исправлением не менялись.
+
+Прошивка собрана и загружена на указанный master через `/dev/ttyUSB0` с разрешения
+пользователя. Обычный upload не переписывал hardwarecfg/NVS: сохранённые четыре
+peer и существующий BLE bond остались доступны. Partition CSV не изменялась.
+После исправления лог зафиксировал:
+
+```text
+matrix: Free heap: 30708 largest: 29696
+main: Startup complete; free heap: 14808, largest internal block: 14336
+```
+
+Диагностический IO/UART запущен, предупреждения об отключении транспорта нет.
+UART на uptime 29,636 s и 91,297 s показал тот же boot_id, allocation failures = 0,
+heap minimum = 11960 B; на втором снимке free = 16196 B, largest internal = 14336 B,
+matrix iterations = 9059, stage = playback. В логах есть активная BLE-связь и
+успешное чтение mesh state. Advertising `Lumadrive 80-3b-96` независимо обнаружен
+локальным Bluetooth-адаптером, без создания нового bond. Повторных panic/abort
+в этом окне не было. Отсутствующие slave дают ошибки enqueue heartbeat
+`ESP_ERR_ESPNOW_NO_MEM` в recovery bursts; наличие радиоочереди не следует
+смешивать с причиной прежнего отказа инициализации BLE.
+
+Сборка после исправления startup до доработки GATT cache: static RAM 59780 B,
+flash used 966615 B, `firmware.bin` 967040 B, запас app slot 16000 B. Таблица выше фиксирует исходный
+срез реализации диагностики до последующих изменений hardware config и startup.
+Host suites diagnostics, matrix runtime/clock, standby reboot и mesh interop
+прошли; добавлены проверки раздельного core/transport init, ленивого роста кэша
+1 → 4 без потери previous summary и отказа роста при недостаточном резерве heap.
+
+После первого успешного BLE-подключения приложение сообщило `Not supported by
+firmware`. Эта формулировка возникает до отправки diagnostic query, если в
+результате service discovery отсутствуют нужные UUID. На master фактическая
+регистрация подтверждена `ble_gatts_find_chr`: diagnostic request handle 30,
+response handle 32. Добавлена инвалидация кэша bonded peer через стандартный
+Service Changed при изменении фактической схемы сервиса: хэш UUID, properties и
+зарегистрированных handles. Маркер `ble_storage/gatt_hash` меняется только при
+изменении схемы, не при каждом boot/build. Это редкая запись метаданных BLE в его
+существующем namespace, не телеметрия и не fallback diagnostic history в main NVS.
+Сохранённые pairing/адреса не удаляются. NimBLE отмечает subscribed bonded peers
+для индикации при следующем подключении. Старому клиенту может потребоваться
+повторный reconnect после обработки Service Changed.
+
+Прошивка с этой доработкой загружена на ту же плату; boot завершился без abort,
+лог подтвердил handles 30/32 и `GATT schema changed; invalidating bonded peer caches`.
+Static RAM 59780 B, flash used 967627 B, image 968048 B (запас slot 14992 B).
+UART на uptime 91,537 s: allocation failures = 0, free = 16992 B,
+minimum = 11972 B, largest internal = 14336 B, matrix iterations = 9091.
+Пользователь подтвердил: после переподключения диагностика на телефоне открылась.
+Инвалидация GATT-кэша решила сообщение `Not supported by firmware` без удаления pairing.
+
+## Проверка замены работающей матрицы
+
+Следующий тест выявил, что успешный startup сам по себе не подтверждает наличие
+запаса для Apply. В работающем приложении через его Flutter VM/MCPToolkit
+воспроизведено переключение существующего режима Test. На master с четырьмя
+доступными slave и BLE-связью получены:
+
+```text
+matrix: Unable to allocate replacement local player
+matrix: Free heap: 14880 largest: 10240; ... player: 5256 ...
+matrix: Unable to prepare replacement runtime
+```
+
+Замер сделан после выхода из неудачной подготовки и освобождения временных
+объектов, поэтому не равен доступной памяти в точке отказа. Конфигурация при этом
+не предельная: два эффекта, две строки, 12 layout mappings, два пользовательских
+режима. Причина — фиксированные массивы 32 runtime layers и 64 полных protobuf
+команд в каждом player. При replacement одновременно существуют старые и новые
+ledger/local players, конфигурации и временные encoding/persistence buffers.
+Проверять только steady heap или static RAM было недостаточно.
+
+В `matrix_core` player хранит layers по фактическому count через проверяемый
+`malloc`/RAII array. Очередь содержит компактные команды без повторения session/
+revision, общих для player; начинается с восьми мест и растёт проверяемыми
+аллокациями до прежнего предела 64. Все sequence/timestamps сохраняют исходную
+ширину; protobuf snapshot восстанавливает полные команды. Рост очереди и restore
+при отказе памяти не теряют прежние команды. Новые layers/effects готовятся до
+замены старых. Пределы 32 layers / 64 pending не уменьшены.
+
+На ESP32 `sizeof(player)` уменьшился **5256 → 1176 B**. Это размер базового
+объекта; фактические layers, эффекты, очередь и encoded definitions учитываются
+отдельно. Host compile-time budget требует `sizeof(player) < 2048`; fault injection
+проверяет отказ роста очереди, сохранность старого player при неудачном prepare,
+отказ restore без потери очереди и последующее успешное восстановление.
+Matrix/clock suites с ASan/UBSan, diagnostics, standby, shift-register/registry
+и animation-trigger suites прошли. LSan не использовался.
+
+Исправленная прошивка загружена на тот же master. В той же Flutter-сессии
+выполнены **пять последовательных replacement, revisions 27 → 32**:
+Test, Apply с временным изменением имени строки, Apply с восстановлением имени,
+Testmode и возврат в исходный Default. Приложение подтвердило `Matrix saved to
+controller`, error = null, dirty = false. Исходная конфигурация считана перед
+тестом; итоговый JSON конфигурации полностью совпал с исходным, mode = 0.
+Изменился только revision; пользовательские правила, эффекты и layout сохранены.
+
+| Измерение на master | Результат |
+| --- | ---: |
+| Free heap при подготовленных replacement players, revision 28 | 18968 B |
+| Free heap при подготовленных replacement players, revision 29 | 19592 B |
+| Free heap после активации revision 32 | 28128 B |
+| Largest block после revision 32 | 16384 B |
+| Minimum heap за startup и последовательные тесты | 11492 B |
+| Allocation failures после новой загрузки | 0 |
+| Минимальный наблюдённый запас стека matrix | 1384 B |
+
+Статический RAM остался 59780 B; flash used 968075 B, image 968496 B,
+запас slot 14544 B. Во время теста четыре slave отвечали и участвовали в deployment;
+их прошивки в этой проверке не перепрошивались. Эти измерения подтверждают данную
+конфигурацию, не любой набор максимальных 32 effects / 16 KiB configuration.
+Расширение оборудования требует отдельного бюджета heap и largest block на
+каждом узле; стоимость RGB/GRB и временного resize описана в `lighting_drivers.md`.
+
+## Дополнительное уменьшение RAM и масштабирование
+
+После compact-player исправления устранены ещё две причины расхода памяти:
+предварительное создание 16 peer с 32 `std::deque` на каждой ноде и второй
+GRB-буфер каждой WS2812-ленты. Peer теперь создаются по необходимости, сетевые
+очереди пустыми не выделяют память, RGB/GRB преобразуется при выдаче в RMT.
+`sizeof(service)` на ESP32 уменьшился 15576 → 3224 B; память реально созданных
+peer и очередей учитывается отдельно. Буферы лент уменьшились с 6 до 3 байт
+на пиксель плюс один байт на ленту. Лимиты нод и команд сохранены.
+
+На том же master с приложением и четырьмя slave измерены около 54 KB free heap
+и около 46 KB при реальном replacement. Отдельная аппаратная проверка успешно
+подготовила конфигурацию на 4500 глобальных / 800 локальных пикселей при живой
+старой матрице: 40928 B free после подготовки, minimum heap теста 28272 B.
+Через реальные RMT master выведены 20 кадров за 577828 µs. Это проверка
+master и его памяти; физический вывод 4500 пикселей всеми slave не выполнялся.
+Подробности, воспроизведение и ограничения: [memory_capacity.md](memory_capacity.md).
+
 ## Оставшаяся аппаратная приёмка и решения
 
-Аппаратные тесты, ток active/standby, airtime, wake latency, динамический free/min/
+Кроме описанной проверки master, ток active/standby, airtime, wake latency, динамический free/min/
 largest heap при OTA, реальные stack watermarks, reset GPIO/отсутствие вспышек,
 сохранность RTC при EN/brownout/WDT, NVS GC/power loss и 7–14-дневный soak
 **не выполнены**. Для приёмки нужны минимум два slave с разными драйверами,
@@ -368,4 +537,6 @@ largest heap при OTA, реальные stack watermarks, reset GPIO/отсу�
 изменение потребления и безопасность импульсов при reset для всех ревизий плат —
 это пункты стендовой приёмки. Новых обязательных аппаратных зависимостей нет;
 смешанные версии используют optional diagnostics API и bounded unsupported/timeout.
-Прошивка устройств, erase NVS и изменение partition table не выполнялись.
+При исходной реализации устройства не прошивались. Позднее по отдельному
+разрешению выполнена описанная выше проверка master; erase NVS и миграция
+partition table не выполнялись.

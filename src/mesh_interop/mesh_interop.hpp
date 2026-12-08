@@ -4,7 +4,6 @@
 #include <esp_now.h>
 #include <esp_timer.h>
 #include <mutex>
-#define CONFIG_DISCOVERY_GPIO GPIO_NUM_16
 
 class mesh_interop {
 

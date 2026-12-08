@@ -144,6 +144,10 @@ expose this paged read without replacing an editor draft.
 The GPIO mask appended to inventory frames reports pins accepted by each node's
 firmware, excluding discovery, flash, and output wiring. Unknown nodes expose
 no selectable pins; known offline capability data may be cached by the app.
+`MatrixInputNode.gpio_labels` optionally maps physical GPIOs to the board's
+displayed 12V SIG/GPIO numbers. Missing mappings display physical pin numbers.
+These labels do not change `MatrixSource.gpio`, `MatrixCondition.gpio`, capability
+masks, or saved rules. They come from each node's USB hardware configuration.
 The matrix document also reports the controller's ESP-IDF application version
 and each node's most recently received version. An empty version means unknown;
 offline values are cached only for the current controller session. Versions come
@@ -181,6 +185,14 @@ their formats. Types and bodies are:
 | 12 inventory | session u64, physical driver count u8 (0–6), repeated slot ID u32, initial pixel count u32, ready u8, kind u8 (1 strip, 2 RGB module), maximum source pixel count u32, GPIO capability mask u64; extended frame appends version length u8 and up to 31 ASCII bytes |
 | 13 identify | session u64, request ID u32, driver slot ID u32 (`0xffffffff` for all), source index u32, draft pixel count u32, reversed u8 (0 or 1) |
 | 14 identify ACK | session u64, request ID u32, result u8 (0 OK, 1 unavailable) |
+| 20 input labels | session u64, GPIO stream u64, GPIO capability mask u64, count u8 (0–32), repeated physical pin u8 and display number u16 |
+
+`INPUT_LABELS` follows each unchanged inventory response. Its maximum frame is
+129 bytes including the header. Labels are accepted only for the current paired
+peer, session, GPIO stream and matching known capability mask. Duplicate pins,
+duplicate resolved display numbers and reserved display number 65535 are rejected
+without partially replacing the previous mapping. Count zero removes mappings.
+Old firmware ignores the new type; old/missing label metadata uses physical pins.
 
 All fixed-width integers are little-endian. Transfers use stop-and-wait ACKs,
 100 ms retry intervals, and three retries after the initial transmission.

@@ -64,6 +64,7 @@ private:
   static void ble_on_reset(int reason);
   static void nimble_host_task(void* param);
   static void ble_hs_configure();
+  static void refresh_gatt_schema();
   void init_ble_device_name();
   void start_advertising();
   void stop_advertising();

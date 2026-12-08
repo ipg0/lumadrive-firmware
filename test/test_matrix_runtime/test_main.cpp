@@ -12,8 +12,8 @@
 #include <cstdio>
 
 using namespace matrix;
-static_assert(sizeof(player) < 8192,
-              "Players must not retain maximum-sized protobuf effect arrays");
+static_assert(sizeof(player) < 2048,
+              "Players must not retain maximum-sized layer or protobuf command arrays");
 const uint8_t master_mac[6] = {2, 1, 2, 3, 4, 5};
 const uint8_t slave_mac[6] = {4, 1, 2, 3, 4, 5};
 static unsigned router_calls = 0;

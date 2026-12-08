@@ -936,6 +936,21 @@ bool player::prepare(const playback_definitions& d,
   auto stream = pb_ostream_from_buffer(bytes.data(), bytes.size());
   if (!write_playback_definitions(stream, d, effects))
     return false;
+  auto layers = make_heap_array<layer>(d.layers_count);
+  if (d.layers_count && !layers)
+    return false;
+  // Effects/layers occupy only the populated slots. Preparing a replacement
+  // must not reserve 32 layers and 64 full protobuf commands in every player.
+  for (size_t i = 0; i < d.layers_count; ++i) {
+    layers[i].effect.reset(create_effect(*effects[i]));
+    if (!layers[i].effect)
+      return false;
+    layers[i].modulated = uses_modulation(*effects[i]);
+    if (layers[i].modulated)
+      layers[i].modulation = effects[i]->modulation;
+  }
+  if (d.layers_count && !reserve_pending(8))
+    return false;
   _definitions = d;
   for (size_t i = 0; i < d.layers_count; ++i) {
     _definitions.layers[i].region_start =
@@ -945,32 +960,39 @@ bool player::prepare(const playback_definitions& d,
   }
   _definition_bytes = std::move(bytes);
   _pending_count = 0;
-  for (auto& l : _layers)
-    l = layer{};
-  for (size_t i = 0; i < d.layers_count; ++i) {
-    _layers[i].effect.reset(create_effect(*effects[i]));
-    if (!_layers[i].effect)
-      return false;
-    _layers[i].modulated = uses_modulation(*effects[i]);
-    if (_layers[i].modulated)
-      _layers[i].modulation = effects[i]->modulation;
-  }
+  _layers = std::move(layers);
   return true;
 }
 bool player::prepare(const player& source) {
   return prepare_encoded(source._definition_bytes.data(), source._definition_bytes.size(),
                          source._definitions.master_session, source._definitions.revision);
 }
+bool player::reserve_pending(size_t count) {
+  if (count > 64)
+    return false;
+  if (count <= _pending_capacity)
+    return true;
+  const size_t capacity =
+      std::min<size_t>(64, std::max<size_t>(count, _pending_capacity ? _pending_capacity * 2 : 8));
+  auto pending = make_heap_array<pending_command>(capacity);
+  if (!pending)
+    return false;
+  for (size_t i = 0; i < _pending_count; ++i)
+    pending[i] = _pending[i];
+  _pending = std::move(pending);
+  _pending_capacity = capacity;
+  return true;
+}
 bool player::enqueue(const animation_command& c) {
   if (c.master_session != _definitions.master_session || c.revision != _definitions.revision ||
-      find(c.entry_id) < 0 || _pending_count == _pending.size())
+      find(c.entry_id) < 0 || _pending_count == 64 || !reserve_pending(_pending_count + 1))
     return false;
   size_t at = _pending_count++;
   while (at && _pending[at - 1].effective_at_us > c.effective_at_us) {
     _pending[at] = _pending[at - 1];
     --at;
   }
-  _pending[at] = c;
+  _pending[at] = {c.effective_at_us, c.entry_id, c.sequence, c.stop};
   return true;
 }
 bool player::restore(const animation_snapshot& s) {
@@ -988,8 +1010,11 @@ bool player::restore(const animation_snapshot& s) {
     if (find(s.pending[i].entry_id) < 0 || s.pending[i].master_session != s.master_session ||
         s.pending[i].revision != s.revision)
       return false;
+  if (!reserve_pending(s.pending_count))
+    return false;
   _pending_count = 0;
-  for (auto& l : _layers) {
+  for (size_t i = 0; i < _definitions.layers_count; ++i) {
+    auto& l = _layers[i];
     l.active = false;
     l.begun = false;
     l.elapsed = 0;
@@ -1028,7 +1053,9 @@ animation_snapshot player::snapshot(const playback_definitions& subset, uint32_t
   }
   for (size_t i = 0; i < _pending_count; ++i)
     if (included(_pending[i].entry_id))
-      s.pending[s.pending_count++] = _pending[i];
+      s.pending[s.pending_count++] = {_definitions.master_session, _definitions.revision,
+                                      _pending[i].sequence,        _pending[i].entry_id,
+                                      _pending[i].effective_at_us, _pending[i].stop};
   return s;
 }
 esp_err_t player::blank() {
@@ -1061,7 +1088,7 @@ esp_err_t player::tick(uint64_t now, bool render, uint32_t excluded_driver,
     l.elapsed = 0;
     if (l.active)
       l.effect->start(0);
-    std::move(_pending.begin() + 1, _pending.begin() + _pending_count, _pending.begin());
+    std::move(_pending.get() + 1, _pending.get() + _pending_count, _pending.get());
     --_pending_count;
   }
   std::array<size_t, 32> order{};

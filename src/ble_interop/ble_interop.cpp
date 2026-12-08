@@ -206,9 +206,59 @@ void ble_interop::ble_on_sync() {
     return;
   }
   ble_svc_gap_device_name_set(ble_interop::instance()._ble_device_name);
+  refresh_gatt_schema();
 
   ble_interop::instance().start_advertising();
   instance()._is_ready = true;
+}
+
+void ble_interop::refresh_gatt_schema() {
+  // Bonded phones cache characteristic discovery across firmware updates.
+  // Hash the registered UUIDs, properties and handles, not the build/boot ID.
+  uint32_t hash = 2166136261U;
+  const auto mix = [&](uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) {
+      hash = (hash ^ uint8_t(value >> (i * 8))) * 16777619U;
+    }
+  };
+  for (auto byte : BLE_INTEROP_SERVICE_UUID.value)
+    mix(byte);
+  for (const auto* chr = GATT_SERVICE_DEFS[0].characteristics; chr->uuid; ++chr) {
+    uint16_t definition = 0, value = 0;
+    const auto rc = ble_gatts_find_chr(&BLE_INTEROP_SERVICE_UUID.u, chr->uuid, &definition, &value);
+    if (rc != 0) {
+      ESP_LOGE(TAG, "GATT characteristic registration missing: %d", rc);
+      return;
+    }
+    const auto* uuid = reinterpret_cast<const ble_uuid128_t*>(chr->uuid);
+    for (auto byte : uuid->value)
+      mix(byte);
+    mix(chr->flags);
+    mix(definition);
+    mix(value);
+    if (chr->uuid == &DIAGNOSTIC_REQUEST_UUID.u || chr->uuid == &DIAGNOSTIC_RESPONSE_UUID.u)
+      ESP_LOGI(TAG, "Diagnostic GATT %s handle=%u",
+               chr->uuid == &DIAGNOSTIC_REQUEST_UUID.u ? "request" : "response", unsigned(value));
+  }
+  nvs_handle_t handle;
+  auto err = nvs_open("ble_storage", NVS_READWRITE, &handle);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Unable to read GATT schema: %s", esp_err_to_name(err));
+    return;
+  }
+  uint32_t previous = 0;
+  if (nvs_get_u32(handle, "gatt_hash", &previous) != ESP_OK || previous != hash) {
+    // Marks subscribed bonded peers for an indication on reconnect. No
+    // periodic writes: the marker changes only when the GATT layout changes.
+    ble_svc_gatt_changed(1, UINT16_MAX);
+    err = nvs_set_u32(handle, "gatt_hash", hash);
+    if (err == ESP_OK)
+      err = nvs_commit(handle);
+    ESP_LOGI(TAG, "GATT schema changed; invalidating bonded peer caches");
+    if (err != ESP_OK)
+      ESP_LOGW(TAG, "Unable to store GATT schema: %s", esp_err_to_name(err));
+  }
+  nvs_close(handle);
 }
 
 void ble_interop::ble_on_reset(int reason) {

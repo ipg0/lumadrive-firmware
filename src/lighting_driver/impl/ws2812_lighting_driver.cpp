@@ -11,7 +11,6 @@ ws2812_lighting_driver::~ws2812_lighting_driver() {
   if (deinit() != ESP_OK)
     return;
   std::free(_pixels);
-  std::free(_wire_pixels);
 }
 
 esp_err_t ws2812_lighting_driver::reserve_layout_pixels(uint32_t source, size_t count) {
@@ -24,22 +23,17 @@ esp_err_t ws2812_lighting_driver::reserve_layout_pixels(uint32_t source, size_t 
     if (error != ESP_OK)
       return error;
   }
-  auto* pixels = static_cast<color*>(std::calloc(count, sizeof(color)));
-  auto* wire = static_cast<uint8_t*>(std::calloc(count, 3));
-  if (!pixels || !wire) {
-    std::free(pixels);
-    std::free(wire);
+  static_assert(sizeof(color) == 3);
+  auto* pixels = static_cast<color*>(std::calloc(1, count * sizeof(color) + 1));
+  if (!pixels)
     return ESP_ERR_NO_MEM;
-  }
   for (size_t i = 0; i < count; ++i)
     new (pixels + i) color();
   if (_pixels)
     std::memcpy(pixels, _pixels, _capacity * sizeof(color));
   // show() waits for transmission completion; resizing runs on the same worker.
   std::free(_pixels);
-  std::free(_wire_pixels);
   _pixels = pixels;
-  _wire_pixels = wire;
   _capacity = count;
   return ESP_OK;
 }
@@ -106,8 +100,9 @@ esp_err_t ws2812_lighting_driver::set_standby(bool standby) {
   if (standby == _standby)
     return ESP_OK;
   if (standby) {
-    clear();
-    auto err = show();
+    auto err = clear();
+    if (err == ESP_OK)
+      err = show();
     if (err != ESP_OK)
       return err;
   }
@@ -122,12 +117,20 @@ esp_err_t ws2812_lighting_driver::set_standby(bool standby) {
 esp_err_t ws2812_lighting_driver::set_pixel(uint16_t index, alpha_color value) {
   if (index >= _capacity)
     return ESP_ERR_INVALID_ARG;
+  if (_transmission_pending) {
+    const auto error = recover_transmission();
+    if (error != ESP_OK)
+      return error;
+  }
   _pixels[index] = value.alpha == 255 ? value.base_color : value.blend_with(_pixels[index]);
   return ESP_OK;
 }
 esp_err_t ws2812_lighting_driver::fill(alpha_color value) {
-  for (size_t i = 0; i < _capacity; ++i)
-    set_pixel(i, value);
+  for (size_t i = 0; i < _capacity; ++i) {
+    const auto error = set_pixel(i, value);
+    if (error != ESP_OK)
+      return error;
+  }
   return ESP_OK;
 }
 esp_err_t ws2812_lighting_driver::show() {
@@ -138,17 +141,15 @@ esp_err_t ws2812_lighting_driver::show() {
     if (error != ESP_OK)
       return error;
   }
-  for (size_t i = 0; i < _capacity; ++i) {
-    _wire_pixels[i * 3] = uint16_t(_pixels[i].g) * _brightness / 255;
-    _wire_pixels[i * 3 + 1] = uint16_t(_pixels[i].r) * _brightness / 255;
-    _wire_pixels[i * 3 + 2] = uint16_t(_pixels[i].b) * _brightness / 255;
-  }
+  auto* bytes = reinterpret_cast<uint8_t*>(_pixels);
+  const auto pixel_bytes = _capacity * sizeof(color);
+  bytes[pixel_bytes] = _brightness;
   rmt_transmit_config_t config = {};
   config.flags.queue_nonblocking = true;
   _transmission_pending = true;
   diagnostics::driver(_diagnostic_id, 6);
   diagnostics::progress(diagnostics::RMT, diagnostics::RUNNING, 1000);
-  auto error = rmt_transmit(_channel, _encoder, _wire_pixels, _capacity * 3, &config);
+  auto error = rmt_transmit(_channel, _encoder, _pixels, pixel_bytes + 1, &config);
   if (error == ESP_OK) {
     diagnostics::driver(_diagnostic_id, 1);
     // 28.8 us/pixel plus reset; allow 100 ms for scheduler and flash latency.
@@ -199,17 +200,28 @@ size_t ws2812_lighting_driver::encode_pixels(const void* data, size_t size, size
                                              size_t available, rmt_symbol_word_t* symbols,
                                              bool* done, void*) {
   const auto* bytes = static_cast<const uint8_t*>(data);
+  // The final byte belongs to the allocation, not to the physical strip. It
+  // snapshots brightness without making the ISR depend on driver lifetime.
+  const auto pixel_bytes = size - 1;
+  const auto brightness = bytes[pixel_bytes];
   size_t count = 0;
-  while (count < available && written < size * 8) {
-    const bool bit = bytes[written / 8] & (0x80u >> (written % 8));
-    auto& symbol = symbols[count++];
-    symbol.level0 = 1;
-    symbol.duration0 = bit ? 9 : 3;
-    symbol.level1 = 0;
-    symbol.duration1 = bit ? 3 : 9;
-    ++written;
+  while (count < available && written < pixel_bytes * 8) {
+    const auto byte_index = written / 8;
+    const auto component = byte_index % 3;
+    const auto rgb_index = byte_index - component + (component == 0 ? 1 : component == 1 ? 0 : 2);
+    const uint8_t value = uint16_t(bytes[rgb_index]) * brightness / 255;
+    // Convert once per byte, including when a callback ends partway through it.
+    do {
+      const bool bit = value & (0x80u >> (written % 8));
+      auto& symbol = symbols[count++];
+      symbol.level0 = 1;
+      symbol.duration0 = bit ? 9 : 3;
+      symbol.level1 = 0;
+      symbol.duration1 = bit ? 3 : 9;
+      ++written;
+    } while (count < available && written % 8);
   }
-  if (count < available && written == size * 8) {
+  if (count < available && written == pixel_bytes * 8) {
     auto& reset = symbols[count++];
     reset.level0 = reset.level1 = 0;
     reset.duration0 = reset.duration1 = 1400; // 280 us latch/reset, including WS2812B-V5.

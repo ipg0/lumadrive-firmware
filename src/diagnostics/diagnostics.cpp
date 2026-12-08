@@ -744,6 +744,11 @@ esp_err_t init(bool master) {
   checkpoint(); // Consume a requested reason immediately; previous stays in RAM.
   if (xTaskCreate(supervisor, "diag_supervisor", 4096, nullptr, 3, &supervisor_handle) != pdPASS)
     return ESP_ERR_NO_MEM;
+  return ESP_OK;
+}
+esp_err_t init_transport() {
+  if (!initialized)
+    return ESP_ERR_INVALID_STATE;
   transport_init();
   return transport_ready ? ESP_OK : ESP_ERR_NO_MEM;
 }
@@ -799,7 +804,8 @@ struct cache_entry {
   uint8_t summary[245]{}, previous_summary[245]{};
   uint8_t* full = nullptr; // Optional, allocated once on the first explicit full request.
 };
-cache_entry* cache = nullptr; // One optional allocation on master, never on a packet/frame path.
+cache_entry* cache = nullptr; // IO worker only; grows when the paired-node count grows.
+size_t cache_capacity = 0;
 uint8_t body[BODY_BYTES];
 size_t body_size = 0;
 uint32_t body_request_id = 0;
@@ -826,10 +832,23 @@ bool authorized(const uint8_t* mac) {
                      : mesh_interop::instance().master_node_matches(mac);
 }
 cache_entry* peer_cache(const uint8_t* mac, bool create) {
-  if (!cache)
-    return nullptr;
+  if (create) {
+    const auto mesh = mesh_interop::instance().get_state();
+    const size_t wanted = std::min<size_t>(mesh.nodes_count, 16);
+    if (wanted > cache_capacity &&
+        esp_get_free_heap_size() >= wanted * sizeof(cache_entry) + 16384) {
+      auto* next = static_cast<cache_entry*>(calloc(wanted, sizeof(cache_entry)));
+      if (next) {
+        for (size_t i = 0; i < cache_capacity; ++i)
+          next[i] = cache[i];
+        free(cache);
+        cache = next;
+        cache_capacity = wanted;
+      }
+    }
+  }
   cache_entry* empty = nullptr;
-  for (size_t i = 0; i < 16; ++i) {
+  for (size_t i = 0; i < cache_capacity; ++i) {
     if (!memcmp(cache[i].mac, mac, 6))
       return &cache[i];
     if (!cache[i].boot_id)
@@ -841,7 +860,7 @@ cache_entry* peer_cache(const uint8_t* mac, bool create) {
   }
   if (create) {
     const auto mesh = mesh_interop::instance().get_state();
-    for (size_t i = 0; i < 16; ++i) {
+    for (size_t i = 0; i < cache_capacity; ++i) {
       bool known = false;
       for (size_t j = 0; j < mesh.nodes_count; ++j)
         known |= !memcmp(cache[i].mac, mesh.nodes[j].mac, 6);
@@ -1278,6 +1297,7 @@ void uart_worker(void*) {
       continue;
     if (c != 'd')
       continue;
+    sample_resources(); // A console request must not report only the pre-radio boot sample.
     uint64_t boot, valid, values[MAX_METRIC];
     power_state power;
     {
@@ -1347,13 +1367,12 @@ void transport_init() {
     incoming = replies = nullptr;
     free(cache);
     cache = nullptr;
+    cache_capacity = 0;
   };
   if (!incoming || !replies) {
     cleanup();
     return;
   }
-  if (live.master)
-    cache = static_cast<cache_entry*>(calloc(16, sizeof(cache_entry)));
   if (xTaskCreate(worker, "diagnostic_io", 8192, nullptr, 1, nullptr) != pdPASS) {
     cleanup();
     return;

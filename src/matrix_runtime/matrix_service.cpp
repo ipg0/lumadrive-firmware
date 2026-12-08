@@ -1,5 +1,6 @@
 #include "matrix_service.hpp"
 #include "matrix_core.hpp"
+#include "bounded_queue.hpp"
 #include "matrix_wire.hpp"
 #include "modulation.hpp"
 #include "../signal_source/source_factory.hpp"
@@ -360,6 +361,7 @@ std::atomic<uint32_t> ble_generation{0};
 std::atomic<bool> overflow{false};
 std::atomic<bool> gpio_overflow{false};
 std::atomic<bool> initialized{false};
+std::atomic<bool> startup_finished{false};
 std::atomic<void (*)()> notify{nullptr};
 std::mutex status_mutex;
 mesh_interop_MatrixStatus published{};
@@ -378,8 +380,8 @@ struct peer {
   bool preview_attempted = false;
   uint32_t sequence = 0;
   unsigned retries = 0;
-  std::deque<animation_command> commands;
-  std::deque<animation_command> retiring_commands;
+  bounded_queue<animation_command, 64> commands;
+  bounded_queue<animation_command, 64> retiring_commands;
   uint32_t retiring_sequence = 0;
   uint64_t retiring_retry = 0;
   unsigned retiring_retries = 0;
@@ -393,9 +395,31 @@ struct peer {
   std::array<mesh_interop_LayoutOutput, MAX_SOURCES_PER_NODE> outputs{};
   uint64_t catalog_at = 0, catalog_retry = 0;
   uint64_t gpio_mask = 0;
+  uint64_t gpio_label_mask = 0;
+  std::array<uint16_t, 40> gpio_display_numbers{};
   uint64_t gpio_known = 0, gpio_high = 0, gpio_state_at = 0, gpio_snapshot_seen = 0,
            gpio_request_at = 0;
   char firmware_version[32]{};
+};
+class peer_storage {
+public:
+  size_t size() const { return _entries.size(); }
+  bool create(size_t index) {
+    if (!_entries[index])
+      _entries[index] = make_heap_object<peer>();
+    return bool(_entries[index]);
+  }
+  peer& operator[](size_t index) { return *_entries[index]; }
+  const peer& operator[](size_t index) const { return *_entries[index]; }
+  int index_of(const peer& value) const {
+    for (size_t i = 0; i < _entries.size(); ++i)
+      if (_entries[i].get() == &value)
+        return static_cast<int>(i);
+    return -1;
+  }
+
+private:
+  std::array<heap_object<peer>, 16> _entries{};
 };
 struct outbound {
   int peer_index = -1;
@@ -487,7 +511,7 @@ public:
   bool waiting_for_discovery_sync = false;
   evaluator retiring_rules;
   receiver ble_rx, radio_rx;
-  std::array<peer, 16> peers{};
+  peer_storage peers;
   size_t peer_count = 0;
   outbound tx;
   mesh_interop_MatrixStatus state{};
@@ -549,7 +573,7 @@ public:
     for (size_t i = 0; i < peer_count; ++i)
       if (!memcmp(peers[i].mac, address, 6))
         return i;
-    if (peer_count == peers.size())
+    if (peer_count == peers.size() || !peers.create(peer_count))
       return -1;
     memcpy(peers[peer_count].mac, address, 6);
     return peer_count++;
@@ -824,7 +848,8 @@ public:
   static bool valid_input(uint32_t pin) {
     uint8_t pull = 0;
     return pin <= 39 && connected_lighting_drivers::gpio_input(pin, pull) &&
-           GPIO_IS_VALID_GPIO(static_cast<int>(pin)) && pin != CONFIG_DISCOVERY_GPIO &&
+           GPIO_IS_VALID_GPIO(static_cast<int>(pin)) &&
+           pin != connected_lighting_drivers::discovery_pin() &&
            !connected_lighting_drivers::uses_gpio(pin) && !(pin >= 6 && pin <= 11);
   }
   static uint64_t input_mask() {
@@ -1072,7 +1097,8 @@ public:
     state.stage = STAGE_DISTRIBUTING;
     state.revision = revision;
     tx = outbound{};
-    for (auto& p : peers) {
+    for (size_t i = 0; i < peer_count; ++i) {
+      auto& p = peers[i];
       p.attempted = false;
       p.replacement_prepared = false;
     }
@@ -1134,6 +1160,23 @@ public:
     w::put(body, length, 1);
     body.insert(body.end(), version, version + length);
     send(destination, w::INVENTORY, body);
+    // Keep the existing inventory byte-for-byte compatible with older masters.
+    // A separate bounded frame also fits when all 12 lighting sources are present.
+    body.clear();
+    w::put(body, session, 8);
+    w::put(body, gpio_stream, 8);
+    const auto mask = input_mask();
+    w::put(body, mask, 8);
+    w::put(body, 0, 1);
+    for (uint32_t pin = 0; pin < 40; ++pin) {
+      const auto number = connected_lighting_drivers::gpio_display_number(pin);
+      if (!(mask & (1ULL << pin)) || number == hardware_config::DEFAULT_DISPLAY_NUMBER)
+        continue;
+      w::put(body, pin, 1);
+      w::put(body, number, 2);
+      ++body[24];
+    }
+    send(destination, w::INPUT_LABELS, body);
   }
   void publish_layout(mesh_interop_LayoutResponse& response) {
     auto bytes = encode(mesh_interop_LayoutResponse_fields, &response);
@@ -1247,15 +1290,23 @@ public:
                pb_encode_string(&stream, value, length);
       };
       const auto add = [&](const uint8_t* address, uint64_t mask, bool known, bool online,
-                           const char* node_version) {
+                           const char* node_version, const peer* source = nullptr) {
         mesh_interop_MatrixInputNode node{};
         memcpy(node.node_mac, address, 6);
         node.known = known;
         node.online = online;
         snprintf(node.firmware_version, sizeof(node.firmware_version), "%.*s", 31, node_version);
         for (uint32_t pin = 0; pin < 40; ++pin)
-          if (mask & (1ULL << pin))
+          if (mask & (1ULL << pin)) {
             node.gpios[node.gpios_count++] = pin;
+            const auto number = source ? (source->gpio_label_mask & (1ULL << pin)
+                                              ? source->gpio_display_numbers[pin]
+                                              : hardware_config::DEFAULT_DISPLAY_NUMBER)
+                                       : connected_lighting_drivers::gpio_display_number(pin);
+            if (number != hardware_config::DEFAULT_DISPLAY_NUMBER &&
+                node.gpio_labels_count < hardware_config::MAX_GPIO_INPUTS)
+              node.gpio_labels[node.gpio_labels_count++] = {pin, number};
+          }
         return pb_encode_tag(&stream, PB_WT_STRING, mesh_interop_MatrixDocument_nodes_tag) &&
                pb_encode_submessage(&stream, mesh_interop_MatrixInputNode_fields, &node);
       };
@@ -1269,7 +1320,7 @@ public:
       for (size_t i = 0; i < peer_count && count < 17; ++i)
         if (mesh_interop::instance().slave_node_exists(peers[i].mac)) {
           if (!add(peers[i].mac, peers[i].gpio_mask, peers[i].catalog_known,
-                   available(peers[i], now), peers[i].firmware_version))
+                   available(peers[i], now), peers[i].firmware_version, &peers[i]))
             return false;
           ++count;
         }
@@ -1418,8 +1469,8 @@ public:
     preview_end = message->end_at_us;
     preview_bytes = std::move(bytes);
     preview_distributing = true;
-    for (auto& peer : peers)
-      peer.preview_attempted = false;
+    for (size_t i = 0; i < peer_count; ++i)
+      peers[i].preview_attempted = false;
     return true;
   }
   void handle_layout_request(const packet& packet, const mesh_interop_LayoutRequest& request,
@@ -1666,6 +1717,9 @@ public:
         ble_rx.reset();
         return;
       }
+      ESP_LOGI("matrix", "Replacement runtime prepared for revision %llu",
+               static_cast<unsigned long long>(revision + 1));
+      log_memory();
       if (!prepare_gpio(playback_definitions(*compact, mac, session, revision + 1))) {
         prepared_ledger.reset();
         prepared_local.reset();
@@ -1904,8 +1958,8 @@ public:
     if (p.gpio_stream) {
       // A new stream identifies a rebooted slave, which has lost all of its
       // RAM-only definitions even if it was already marked unavailable.
-      const auto index = static_cast<int>(&p - peers.data());
-      if (tx.peer_index == index)
+      const auto index = peers.index_of(p);
+      if (index >= 0 && tx.peer_index == index)
         tx = outbound{};
       p.ready = false;
       p.definitions = false;
@@ -1924,6 +1978,7 @@ public:
     p.gpio_degraded = false;
     p.gpio_known = p.gpio_high = p.gpio_state_at = p.gpio_snapshot_seen = 0;
     p.catalog_known = false;
+    p.gpio_label_mask = 0;
     p.catalog_at = 0;
     p.catalog_retry = 0;
     p.firmware_version[0] = '\0';
@@ -2091,6 +2146,7 @@ public:
         if (version_length)
           memcpy(p.firmware_version, b + base_size + 1, version_length);
         p.firmware_version[version_length] = '\0';
+        p.gpio_label_mask &= mask;
         p.gpio_mask = mask;
         p.gpio_known &= mask;
         p.outputs = outputs;
@@ -2098,6 +2154,34 @@ public:
         p.catalog_known = true;
         p.catalog_at = now;
         default_layout_dirty = true;
+      } else if (type == w::INPUT_LABELS && n >= 25 && w::get(b, 8) == session) {
+        const auto stream = w::get(b + 8, 8), mask = w::get(b + 16, 8);
+        if (!p.catalog_known || !stream || stream != p.gpio_stream || mask != p.gpio_mask ||
+            b[24] > hardware_config::MAX_GPIO_INPUTS || n != 25 + size_t(b[24]) * 3)
+          return;
+        uint64_t label_mask = 0;
+        std::array<uint16_t, 40> numbers{};
+        for (size_t i = 0; i < b[24]; ++i) {
+          const auto* item = b + 25 + i * 3;
+          const auto pin = item[0];
+          const auto number = w::get(item + 1, 2);
+          if (pin >= 40 || !(mask & (1ULL << pin)) || (label_mask & (1ULL << pin)) ||
+              number == hardware_config::DEFAULT_DISPLAY_NUMBER)
+            return;
+          label_mask |= 1ULL << pin;
+          numbers[pin] = number;
+        }
+        for (unsigned pin = 0; pin < 40; ++pin) {
+          if (!(mask & (1ULL << pin)))
+            continue;
+          const auto number = label_mask & (1ULL << pin) ? numbers[pin] : pin;
+          for (unsigned other = 0; other < pin; ++other)
+            if ((mask & (1ULL << other)) &&
+                number == (label_mask & (1ULL << other) ? numbers[other] : other))
+              return;
+        }
+        p.gpio_label_mask = label_mask;
+        p.gpio_display_numbers = numbers;
       } else if (type == w::IDENTIFY_ACK && n == 13 && w::get(b, 8) == session &&
                  identifying.active && identifying.peer_index == index &&
                  identifying.wire_id == w::get(b + 8, 4)) {
@@ -2338,29 +2422,29 @@ public:
           continue;
         auto& p = s.peers[index];
         if (previous) {
-          if (p.retiring_commands.size() < 64) {
-            auto c = command;
-            c.sequence = ++p.retiring_sequence;
-            p.retiring_commands.push_back(c);
-          } else
-            s.error("Retiring command queue overflow");
+          auto c = command;
+          c.sequence = p.retiring_sequence + 1;
+          if (p.retiring_commands.push_back(c))
+            p.retiring_sequence = c.sequence;
+          else
+            s.error("Unable to queue retiring command");
           continue;
         }
         if (!p.ready && !p.snapshotting)
           continue;
-        if (p.commands.size() == 64) {
+        auto c = command;
+        c.sequence = p.sequence + 1;
+        if (!p.commands.push_back(c)) {
           p.ready = false;
           p.snapshotting = false;
           p.commands.clear();
           if (s.tx.peer_index == index && s.tx.kind == 2)
             s.tx = outbound{};
           p.last_recover = 0;
-          s.error("Node command queue overflow; recovering snapshot");
+          s.error("Unable to queue node command; recovering snapshot");
           continue;
         }
-        auto c = command;
-        c.sequence = ++p.sequence;
-        p.commands.push_back(c);
+        p.sequence = c.sequence;
       }
     }
     return true;
@@ -2377,7 +2461,8 @@ public:
     retiring_rules = rules;
     config = std::move(candidate);
     ledger = std::move(prepared_ledger);
-    for (auto& p : peers) {
+    for (size_t i = 0; i < peer_count; ++i) {
+      auto& p = peers[i];
       p.retiring_commands = std::move(p.commands);
       p.retiring_sequence = p.sequence;
       p.retiring_retry = p.last_retry;
@@ -2949,6 +3034,7 @@ public:
     rules.set_gpio_lookup(lookup_gpio, this);
     initialize_configuration();
     log_memory();
+    startup_finished.store(true);
     TickType_t next_frame = xTaskGetTickCount();
 #ifdef MATRIX_MEMORY_STRESS_TEST
     bool memory_test_done = false;
@@ -3069,8 +3155,8 @@ public:
       pending_snapshot.reset();
       retiring_config.reset();
       retiring_ledger.reset();
-      for (auto& p : peers)
-        p.retiring_commands.clear();
+      for (size_t i = 0; i < peer_count; ++i)
+        peers[i].retiring_commands.clear();
       cleanup_gpio();
       if (master)
         state.stage = STAGE_ACTIVE;
@@ -3156,6 +3242,8 @@ heap_object<service> instance;
 } // namespace
 
 static bool enqueue_sensor_sample(const signal_source::sample& sample);
+
+bool startup_complete() { return startup_finished.load(); }
 
 esp_err_t init() {
   if (instance)

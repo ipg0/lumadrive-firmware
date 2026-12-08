@@ -27,7 +27,8 @@ enum type : uint8_t {
   GPIO_STATE_ACK,
   GPIO_STATE_REQUEST,
   SIGNAL_BATCH,
-  SENSOR_BATCH
+  SENSOR_BATCH,
+  INPUT_LABELS
 };
 using wire_encoding::get;
 using wire_encoding::put;
@@ -45,6 +46,6 @@ inline std::vector<uint8_t> packet(type t, const std::vector<uint8_t>& body) {
 }
 inline bool valid(const uint8_t* p, size_t n) {
   return n >= HEADER_SIZE && n <= PACKET_LIMIT && get(p, 4) == MAGIC && p[4] == VERSION &&
-         get(p + 6, 2) == n - HEADER_SIZE && p[5] >= BEGIN && p[5] <= SENSOR_BATCH;
+         get(p + 6, 2) == n - HEADER_SIZE && p[5] >= BEGIN && p[5] <= INPUT_LABELS;
 }
 } // namespace matrix::wire

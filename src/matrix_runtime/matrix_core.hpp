@@ -159,15 +159,21 @@ private:
     mesh_interop_AnimationModulation modulation{};
   };
   int find(uint32_t id) const;
+  struct pending_command {
+    uint64_t effective_at_us = 0;
+    uint32_t entry_id = 0, sequence = 0;
+    bool stop = false;
+  };
+  bool reserve_pending(size_t count);
   bool (*_signal_lookup)(void*, uint64_t, uint32_t, uint64_t, float&) = nullptr;
   void* _signal_arg = nullptr;
   bool prepare(const playback_definitions& definitions,
                const std::array<const matrix_effect*, 32>& effects);
   playback_definitions _definitions{};
   std::vector<uint8_t> _definition_bytes;
-  std::array<layer, 32> _layers;
-  std::array<animation_command, 64> _pending{};
-  size_t _pending_count = 0;
+  heap_array<layer> _layers;
+  heap_array<pending_command> _pending;
+  size_t _pending_count = 0, _pending_capacity = 0;
   driver_resolver _resolver;
 };
 

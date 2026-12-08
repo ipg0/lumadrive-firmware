@@ -14,5 +14,6 @@ enum esp_reset_reason_t {
 };
 esp_reset_reason_t esp_reset_reason();
 void esp_restart();
-inline uint32_t esp_get_free_heap_size() { return 100000; }
+inline uint32_t diagnostic_free_heap = 100000;
+inline uint32_t esp_get_free_heap_size() { return diagnostic_free_heap; }
 inline uint32_t esp_get_minimum_free_heap_size() { return 50000; }

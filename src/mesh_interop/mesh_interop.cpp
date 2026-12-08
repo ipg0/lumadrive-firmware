@@ -1,6 +1,8 @@
 #include "mesh_interop.hpp"
 #include "../diagnostics/hooks.hpp"
 #include "../global_config/global_config.hpp"
+#include "../connected_lighting_drivers/connected_lighting_drivers.hpp"
+#include "../hardware_config/hardware_config.hpp"
 #include "mesh_interop_frame/mesh_interop_frame.hpp"
 #include "mesh_interop_frame/impl/mesh_interop_frame_discover.hpp"
 #include "mesh_interop_frame/impl/mesh_interop_frame_heartbeat.hpp"
@@ -129,17 +131,20 @@ mesh_interop::mesh_interop() {
     ESP_ERROR_CHECK(esp_now_add_peer(&broadcast_peer_info));
   }
 
-  gpio_config_t discovery_gpio_conf = {
-      .pin_bit_mask = (1ULL << CONFIG_DISCOVERY_GPIO),
-      .mode = GPIO_MODE_INPUT,
-      .pull_up_en = GPIO_PULLUP_ENABLE,
-      .pull_down_en = GPIO_PULLDOWN_DISABLE,
-      .intr_type = GPIO_INTR_DISABLE,
-  };
+  const auto discovery_pin = connected_lighting_drivers::discovery_pin();
+  bool force_discovery = false;
+  if (discovery_pin != hardware_config::NO_PIN) {
+    gpio_config_t discovery_gpio_conf = {
+        .pin_bit_mask = (1ULL << discovery_pin),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = discovery_pin < 34 ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
 
-  ESP_ERROR_CHECK(gpio_config(&discovery_gpio_conf));
-
-  bool force_discovery = gpio_get_level(CONFIG_DISCOVERY_GPIO) == 0;
+    ESP_ERROR_CHECK(gpio_config(&discovery_gpio_conf));
+    force_discovery = gpio_get_level(static_cast<gpio_num_t>(discovery_pin)) == 0;
+  }
 
   if (force_discovery) {
     ESP_LOGW("mesh_interop", "Discovery GPIO is LOW, forcing discovery mode on boot");

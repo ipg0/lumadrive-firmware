@@ -8,6 +8,7 @@
 #include <cstring>
 #include <array>
 #include <vector>
+#include <cstdlib>
 
 namespace {
 int64_t now = 1000000;
@@ -17,6 +18,8 @@ std::vector<std::array<uint8_t, 6>> peers;
 const uint8_t slave_mac[6] = {2, 2, 3, 4, 5, 6};
 const uint8_t offline_mac[6] = {4, 2, 3, 4, 5, 6};
 unsigned heartbeat_count = 0;
+uint8_t configured_discovery_pin = 16;
+unsigned readonly_opens = 0;
 bool simulate_windows = false, window_received = false;
 bool reject_wake_window = false;
 diagnostics::reset_cause fault_reason = diagnostics::UNKNOWN;
@@ -26,6 +29,9 @@ void tick(int64_t at) {
   timer.callback(timer.arg);
 }
 } // namespace
+namespace connected_lighting_drivers {
+uint8_t discovery_pin() { return configured_discovery_pin; }
+} // namespace connected_lighting_drivers
 int64_t esp_timer_get_time() { return now; }
 uint32_t esp_random() { return 100; }
 global_config::global_config() : _master_node(true) {}
@@ -73,6 +79,8 @@ esp_err_t esp_now_send(const uint8_t* destination, const uint8_t* bytes, size_t 
   return ESP_OK;
 }
 esp_err_t nvs_open(const char*, int mode, nvs_handle_t* handle) {
+  if (mode == NVS_READONLY)
+    ++readonly_opens;
   *handle = 1;
   return mode == NVS_READONLY ? ESP_ERR_NVS_NOT_FOUND : ESP_OK;
 }
@@ -82,9 +90,25 @@ esp_err_t nvs_erase_key(nvs_handle_t, const char*) { return ESP_OK; }
 esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
 void nvs_close(nvs_handle_t) {}
 
-int main() {
-  fake_gpio_levels[GPIO_NUM_16] = 1;
+int main(int argc, char** argv) {
+  if (argc > 1)
+    configured_discovery_pin = std::strtoul(argv[1], nullptr, 10);
+  const bool pressed = argc > 2;
+  fake_gpio_levels.fill(1);
+  fake_gpio_levels[GPIO_NUM_16] = 0; // A relocated or disabled button must ignore GPIO16.
+  if (configured_discovery_pin != UINT8_MAX)
+    fake_gpio_levels[configured_discovery_pin] = pressed ? 0 : 1;
   auto& mesh = mesh_interop::instance();
+  assert(readonly_opens == (pressed ? 0u : 1u));
+  if (configured_discovery_pin == UINT8_MAX) {
+    for (const auto& config : fake_gpio_configs)
+      assert(!config.pin_bit_mask);
+  } else {
+    assert(fake_gpio_configs[configured_discovery_pin].pin_bit_mask ==
+           (1ULL << configured_discovery_pin));
+    assert(fake_gpio_configs[configured_discovery_pin].pull_up_en ==
+           (configured_discovery_pin < 34));
+  }
   assert(timers_created == 1 && mesh.is_discovery_mode());
   assert(mesh.register_slave_node(slave_mac) == ESP_OK);
   assert(mesh.finish_discovery() == ESP_OK);
