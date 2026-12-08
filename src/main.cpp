@@ -10,6 +10,7 @@
 #include "ota_update/mesh_ota.hpp"
 #include "node_power/node_power.hpp"
 #include "standby_reboot/standby_reboot.hpp"
+#include "diagnostics/diagnostics.hpp"
 #include <esp_err.h>
 #include <esp_log.h>
 
@@ -26,12 +27,15 @@ void app_main() {
   }
   global_config::instance();
   ESP_ERROR_CHECK(node_power::init(global_config::instance().is_master_node()));
-  ESP_ERROR_CHECK(standby_reboot::init(global_config::instance().is_master_node()));
+  const auto diagnostic_status = standby_reboot::init(global_config::instance().is_master_node());
+  if (diagnostic_status != ESP_OK)
+    ESP_LOGW("main", "Optional diagnostics unavailable: %s", esp_err_to_name(diagnostic_status));
   master_clock_manager::instance();
   ESP_ERROR_CHECK(ota_update::init());
   ESP_ERROR_CHECK(mesh_ota::init());
   ESP_ERROR_CHECK(mesh_packet_router().add(mesh_ota::receive) ? ESP_OK : ESP_ERR_NO_MEM);
   ESP_ERROR_CHECK(mesh_packet_router().add(matrix_service::receive) ? ESP_OK : ESP_ERR_NO_MEM);
+  mesh_packet_router().add(diagnostics::receive);
   mesh_interop::instance();
   ESP_ERROR_CHECK(matrix_service::init());
   ble_interop::instance();

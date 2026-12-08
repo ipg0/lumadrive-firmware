@@ -1,4 +1,5 @@
 #include "mesh_ota.hpp"
+#include "diagnostics/hooks.hpp"
 #include "ota_update.hpp"
 #include "global_config/global_config.hpp"
 #include "mesh_interop/mesh_interop.hpp"
@@ -42,7 +43,9 @@ void send_response(const uint8_t* mac, uint32_t sequence, const uint8_t* status)
   frame[4] = RESPONSE;
   put32(frame + 5, sequence);
   std::memcpy(frame + HEADER, status, 16);
-  esp_now_send(mac, frame, sizeof(frame));
+  diagnostics::add(diagnostics::TX_PACKETS);
+  if (esp_now_send(mac, frame, sizeof(frame)) != ESP_OK)
+    diagnostics::add(diagnostics::TX_API_FAILURES);
 }
 bool complete(const uint8_t* command, size_t size, const uint8_t* status) {
   const auto op = command[0];
@@ -72,6 +75,7 @@ void worker(void*) {
   for (;;) {
     if (xQueueReceive(requests, &incoming, portMAX_DELAY) != pdTRUE)
       continue;
+    diagnostics::operation_lease lease(diagnostics::OTA);
     if (global_config::instance().is_master_node() ||
         !mesh_interop::instance().master_node_matches(incoming.mac))
       continue;
@@ -118,11 +122,14 @@ bool receive(const uint8_t mac[6], const uint8_t* data, size_t size) {
   if (size < HEADER || std::memcmp(data, MAGIC, 4))
     return false;
   if (data[4] == REQUEST && size >= HEADER + 5 && size <= HEADER + MAX_COMMAND && requests) {
+    if (!diagnostics::operation_gate(diagnostics::OTA, true))
+      return true;
     request item{};
     std::memcpy(item.mac, mac, 6);
     item.size = size;
     std::memcpy(item.bytes, data, size);
-    xQueueSend(requests, &item, 0);
+    if (xQueueSend(requests, &item, 0) != pdTRUE)
+      diagnostics::operation_gate(diagnostics::OTA, false);
   } else if (data[4] == RESPONSE && size == HEADER + 16 && responses) {
     response item{};
     std::memcpy(item.mac, mac, 6);
@@ -145,7 +152,9 @@ bool exchange(const uint8_t mac[6], const uint8_t* data, size_t size, uint8_t st
   while (xQueueReceive(responses, &item, 0) == pdTRUE) {
   }
   for (unsigned attempt = 0; attempt < RETRIES; ++attempt) {
-    esp_now_send(mac, frame, HEADER + size);
+    diagnostics::add(diagnostics::TX_PACKETS);
+    if (esp_now_send(mac, frame, HEADER + size) != ESP_OK)
+      diagnostics::add(diagnostics::TX_API_FAILURES);
     const auto started = esp_timer_get_time();
     while (esp_timer_get_time() - started < RETRY_MS * 1000) {
       if (xQueueReceive(responses, &item, pdMS_TO_TICKS(RETRY_MS)) != pdTRUE)

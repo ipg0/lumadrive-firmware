@@ -1,4 +1,5 @@
 #include "mesh_interop_frame_heartbeat.hpp"
+#include "../../../diagnostics/hooks.hpp"
 #include "mesh_interop_frame_heartbeat_reply.hpp"
 #include "../../mesh_interop.hpp"
 #include "global_config/global_config.hpp"
@@ -53,8 +54,12 @@ esp_err_t mesh_interop_frame<mesh_interop_frame_type::HEARTBEAT>::handle() const
     return ESP_OK;
   }
   master_clock_manager::instance().synchronize(_master_timestamp, received_at_us, _session);
+  diagnostics::add(diagnostics::HEARTBEATS);
+  diagnostics::set(diagnostics::LAST_HEARTBEAT_MS, uint64_t(received_at_us) / 1000);
   const auto* reply = new mesh_interop_frame<mesh_interop_frame_type::HEARTBEAT_REPLY>(this);
   esp_err_t ret = reply->send();
+  if (ret == ESP_OK)
+    diagnostics::add(diagnostics::HEARTBEAT_REPLIES);
   delete reply;
   return ret;
 }

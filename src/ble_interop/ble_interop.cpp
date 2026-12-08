@@ -1,4 +1,5 @@
 #include "ble_interop.hpp"
+#include "diagnostics/diagnostics.hpp"
 #include "../global_config/global_config.hpp"
 #include "../mesh_interop/mesh_interop.hpp"
 #include "esp_mac.h"
@@ -68,6 +69,7 @@ int ble_interop::handle_ble_gap_event(struct ble_gap_event* event, void* arg) {
   case BLE_GAP_EVENT_DISCONNECT:
     matrix_service::disconnect(event->disconnect.conn.conn_handle);
     ota_update::disconnect();
+    diagnostics::disconnect(event->disconnect.conn.conn_handle);
     ESP_LOGI("ble_interop", "Received BLE GAP event of type DISCONNECT");
     ESP_LOGI("ble_interop", "BLE disconnected, reason=%d", event->disconnect.reason);
     ble_interop::instance()._is_connected = false;

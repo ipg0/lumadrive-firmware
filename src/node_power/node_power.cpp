@@ -1,4 +1,5 @@
 #include "node_power.hpp"
+#include "../diagnostics/hooks.hpp"
 #include "../connected_lighting_drivers/connected_lighting_drivers.hpp"
 #include <esp_log.h>
 #include <esp_pm.h>
@@ -45,6 +46,7 @@ esp_err_t set_standby(bool standby) {
     return ESP_ERR_INVALID_STATE;
   if ((standby && standby_allowed()) || (!standby && !suspended && active_lock_held))
     return ESP_OK;
+  diagnostics::power(diagnostics::TRANSITIONING, false);
   // Acquire before touching peripherals on wake. On a partial failure retain
   // the lock and retry; never allow CPU sleep with partially resumed outputs.
   if (!active_lock_held) {
@@ -70,6 +72,7 @@ esp_err_t set_standby(bool standby) {
       return err;
     active_lock_held = false;
   }
+  diagnostics::power(standby ? diagnostics::STANDBY : diagnostics::ACTIVE, standby);
   ESP_LOGI("node_power", "%s",
            standby ? "Outputs paused; CPU light sleep allowed" : "CPU awake; outputs resumed");
   return ESP_OK;

@@ -17,6 +17,7 @@
 #include "../mesh_interop/mesh_interop.hpp"
 #include "../node_power/node_power.hpp"
 #include "../standby_reboot/standby_reboot.hpp"
+#include "../diagnostics/hooks.hpp"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -368,6 +369,7 @@ std::array<uint8_t, 512> layout_response_bytes{0x08, 0};
 size_t layout_response_size = 2;
 
 struct peer {
+  uint8_t diagnostic_playback = 255;
   uint8_t mac[6]{};
   uint64_t seen = 0, last_retry = 0, last_recover = 0;
   bool definitions = false, ready = false, snapshotting = false;
@@ -416,6 +418,7 @@ public:
   uint8_t inbound_kind = 0;
   uint64_t inbound_revision = 0;
   bool deployment = false;
+  bool diagnostic_transfer_active = false;
   bool default_layout_dirty = false;
   bool configuration_persisted = false, active_persisted = false;
   bool upload_is_layout = false;
@@ -479,6 +482,7 @@ public:
   uint64_t standby_last_sync = 0;
   uint64_t discovery_last_sync = 0;
   bool standby = false;
+  bool standby_radio_recovery = false;
   bool discovering = false;
   bool waiting_for_discovery_sync = false;
   evaluator retiring_rules;
@@ -489,10 +493,18 @@ public:
   mesh_interop_MatrixStatus state{};
 
   void error(const char* message, bool fatal = false) {
+    diagnostics::set(diagnostics::TRANSFER_ERROR, fatal ? 2 : 1);
     snprintf(state.error, sizeof(state.error), "%s", message);
     if (fatal)
       state.stage = STAGE_FAILED;
     ESP_LOGW("matrix", "%s", message);
+  }
+  void update_diagnostic_transfer() {
+    const bool active = ble_rx.id() || radio_rx.id() || deployment || tx.peer_index >= 0;
+    if (active == diagnostic_transfer_active)
+      return;
+    diagnostics::operation_gate(diagnostics::TRANSFER, active);
+    diagnostic_transfer_active = active;
   }
   void log_memory() const {
 #ifdef ESP_PLATFORM
@@ -527,8 +539,11 @@ public:
   }
   void send(const uint8_t* dest, w::type type, const std::vector<uint8_t>& body) {
     auto p = w::packet(type, body);
-    if (!p.empty())
-      esp_now_send(dest, p.data(), p.size());
+    if (!p.empty()) {
+      diagnostics::add(diagnostics::TX_PACKETS);
+      if (esp_now_send(dest, p.data(), p.size()) != ESP_OK)
+        diagnostics::add(diagnostics::TX_API_FAILURES);
+    }
   }
   int find_peer(const uint8_t* address) {
     for (size_t i = 0; i < peer_count; ++i)
@@ -1682,6 +1697,9 @@ public:
     tx.checksum = crc32(tx.bytes.data(), tx.bytes.size());
     peers[index].snapshotting = kind == 2;
     peers[index].last_recover = esp_timer_get_time();
+    if (!deployment && kind == 2 && !peers[index].ready)
+      diagnostics::peer(peers[index].mac, diagnostics::PEER_RECOVERY);
+    diagnostics::peer(peers[index].mac, diagnostics::PEER_TRANSFER, uint32_t(kind) << 16);
   }
   [[gnu::noinline]] void transfer_step(uint64_t now) {
     if (tx.peer_index < 0 || (tx.last_send && now - tx.last_send < 100000))
@@ -1724,6 +1742,9 @@ public:
     if (n != 10 || tx.peer_index != index || w::get(b, 4) != tx.id || b[8] != tx.phase)
       return;
     auto& p = peers[index];
+    diagnostics::peer(p.mac, diagnostics::PEER_ACK);
+    diagnostics::peer(p.mac, diagnostics::PEER_TRANSFER,
+                      uint64_t(tx.phase) | (uint64_t(tx.kind) << 16) | (uint64_t(b[9]) << 32));
     if (b[9] != 0) {
       if (tx.kind == 3) {
         p.preview_attempted = true;
@@ -2118,6 +2139,7 @@ public:
       else if (type == w::ACK)
         transfer_ack(index, b, n);
       else if (type == w::COMMAND_ACK && n == 20 && w::get(b, 8) == session) {
+        diagnostics::peer(p.mac, diagnostics::PEER_ACK);
         if (!p.retiring_commands.empty() &&
             w::get(b + 8, 8) == p.retiring_commands.front().revision &&
             w::get(b + 16, 4) == p.retiring_commands.front().sequence) {
@@ -2236,6 +2258,13 @@ public:
       bool ok = id == completed_transfer || (radio_rx.complete(id) && install_received());
       if (ok)
         completed_transfer = id;
+      else {
+        diagnostics::add(inbound_kind == 1 ? diagnostics::DEFINITIONS_REJECTED
+                                           : diagnostics::SNAPSHOTS_REJECTED);
+        diagnostics::record(inbound_kind == 1 ? diagnostics::DEFINITIONS_INVALID
+                                              : diagnostics::SNAPSHOT_INVALID,
+                            id);
+      }
       acknowledge(packet.mac, id, 2, ok);
     } else if (type == w::COMMAND) {
       animation_command c{};
@@ -2662,6 +2691,10 @@ public:
                 : p.ready          ? (p.gpio_degraded ? NODE_DEGRADED : NODE_READY)
                 : (tx.peer_index == int(i) || deployment) ? NODE_PREPARING
                                                           : NODE_DEGRADED;
+      if (p.diagnostic_playback != s.state) {
+        p.diagnostic_playback = s.state;
+        diagnostics::peer(p.mac, diagnostics::PEER_PLAYBACK, s.state);
+      }
     }
   }
   void reset_slave_playback() {
@@ -2738,11 +2771,14 @@ public:
       reset_slave_playback();
       standby_last_sync = last_sync;
       auto err = mesh_interop::instance().set_standby_radio(true);
+      standby_radio_recovery = err != ESP_OK;
       if (err != ESP_OK)
         ESP_LOGW("matrix", "Unable to enable standby radio: %s", esp_err_to_name(err));
       ESP_LOGI("matrix", "Controller timed out; outputs off and node in standby");
     }
     if (standby) {
+      if (standby_radio_recovery)
+        standby_radio_recovery = mesh_interop::instance().set_standby_radio(true) != ESP_OK;
       const auto sleep_err = node_power::set_standby(true);
       if (sleep_err != ESP_OK)
         ESP_LOGW("matrix", "Unable to enable CPU standby: %s", esp_err_to_name(sleep_err));
@@ -2764,6 +2800,7 @@ public:
       }
       standby_reboot::set_standby(false);
       standby = false;
+      standby_radio_recovery = false;
       session = 0; // Force a fresh HELLO and snapshot, even for the same controller session.
       ESP_LOGI("matrix", "Controller heartbeat received; recovering playback");
     }
@@ -2900,11 +2937,13 @@ public:
       error("Unable to initialize provisioned GPIO inputs");
   }
   void run() {
+    diagnostics::progress(diagnostics::MATRIX, diagnostics::RUNNING, 30000);
     master = global_config::instance().is_master_node();
     memcpy(mac, global_config::instance().get_mesh_mac(), 6);
     session = master_clock_manager::instance().session();
     state.master_session = session;
     memcpy(state.master_mac, mac, 6);
+    publish(); // Keep controller identity/status readable before configuration initialization.
     startup_at = esp_timer_get_time();
     initialize_provisioned_gpio();
     rules.set_gpio_lookup(lookup_gpio, this);
@@ -2916,6 +2955,7 @@ public:
 #endif
     for (;;) {
       uint64_t now = esp_timer_get_time();
+      diagnostics::progress(diagnostics::MATRIX, diagnostics::RUNNING, 30000);
 #ifdef MATRIX_MEMORY_STRESS_TEST
       if (master && !memory_test_done && now - startup_at >= 10000000 &&
           (config || now - startup_at >= 20000000)) {
@@ -2927,6 +2967,7 @@ public:
 #endif
       if (!master)
         slave_step(now);
+      diagnostics::set(diagnostics::MATRIX_STAGE, 1);
 #ifdef MATRIX_STANDBY_HARDWARE_TEST
       standby_hardware_test::step(*this, now);
 #endif
@@ -2950,11 +2991,16 @@ public:
         ble_rx.reset();
         error("Upload connection closed", true);
       }
-      if (xQueueReceive(ble_queue, &p, 0) == pdTRUE)
+      if (xQueueReceive(ble_queue, &p, 0) == pdTRUE) {
+        diagnostics::operation_lease lease(diagnostics::CONFIGURATION);
         handle_upload(p, now);
+        update_diagnostic_transfer();
+      }
       uint32_t old_id = ble_rx.id();
       ble_rx.expire(now);
       radio_rx.expire(now);
+      update_diagnostic_transfer();
+      diagnostics::set(diagnostics::TRANSFER_STAGE, radio_rx.id() ? 1 : 0);
       if (old_id && !ble_rx.id())
         error("Upload timed out", true);
       auto clock = static_cast<uint64_t>(master_clock_manager::instance().get_master_time());
@@ -2962,9 +3008,11 @@ public:
         collect_sensor_samples(clock);
       if (master)
         master_step(now, clock);
+      diagnostics::set(diagnostics::MATRIX_STAGE, 2);
       transfer_step(now);
       const TickType_t ticks = xTaskGetTickCount();
       if (static_cast<int32_t>(ticks - next_frame) >= 0) {
+        diagnostics::set(diagnostics::MATRIX_STAGE, 3);
         playback_step(clock);
         next_frame = ticks + pdMS_TO_TICKS(10);
       }
@@ -2984,6 +3032,15 @@ public:
         }
       }
       publish();
+      diagnostics::set(diagnostics::MATRIX_STAGE, 4);
+      diagnostics::set(diagnostics::MATRIX_MAX_ITERATION_US, uint64_t(esp_timer_get_time()) - now);
+      diagnostics::set(diagnostics::COMMAND_SEQUENCE, local_sequence);
+      diagnostics::set(diagnostics::GPIO_SEQUENCE, gpio_sequence);
+      diagnostics::set(diagnostics::PRIORITY_HIGH_WATER, uxQueueMessagesWaiting(priority_queue));
+      diagnostics::set(diagnostics::GPIO_HIGH_WATER, uxQueueMessagesWaiting(gpio_queue));
+      diagnostics::add(diagnostics::MATRIX_ITERATIONS);
+      diagnostics::pulse();
+      diagnostics::progress(diagnostics::MATRIX, diagnostics::WAITING, 30000, true);
       // ACKs wake the worker between render frames. A 10 ms sleep per packet
       // would make a simultaneous multi-layer trigger miss its 100 ms lead.
       const TickType_t current = xTaskGetTickCount();
@@ -2994,6 +3051,8 @@ public:
     }
   }
   [[gnu::noinline]] void playback_step(uint64_t clock) {
+    if (diagnostics::outputs_suppressed())
+      return;
     if (standby || discovering || waiting_for_discovery_sync)
       return;
     signal_values.retain(local ? local->definitions().revision : 0,
@@ -3150,8 +3209,11 @@ bool receive(const uint8_t mac[6], const uint8_t* data, size_t size) {
                        data[5] == w::IDENTIFY_ACK
                    ? priority_queue
                    : radio_queue;
-  if (xQueueSend(queue, &p, 0) != pdTRUE)
+  if (xQueueSend(queue, &p, 0) != pdTRUE) {
     overflow.store(true);
+    diagnostics::add(diagnostics::RX_DROPS);
+    diagnostics::record(diagnostics::QUEUE_OVERFLOW, 1);
+  }
   if (worker_task)
     xTaskNotifyGive(worker_task);
   return true;
@@ -3172,12 +3234,16 @@ static bool enqueue_sensor_sample(const signal_source::sample& sample) {
 bool upload(uint16_t connection, const uint8_t* data, size_t size) {
   if (!initialized.load() || size > 512 || !size)
     return false;
+  if (!diagnostics::operation_gate(diagnostics::CONFIGURATION, true))
+    return false;
   packet p;
   p.connection = connection;
   p.generation = ble_generation.load();
   memcpy(p.data, data, size);
   p.size = size;
   const bool queued = xQueueSend(ble_queue, &p, 0) == pdTRUE;
+  if (!queued)
+    diagnostics::operation_gate(diagnostics::CONFIGURATION, false);
   if (queued && worker_task)
     xTaskNotifyGive(worker_task);
   return queued;

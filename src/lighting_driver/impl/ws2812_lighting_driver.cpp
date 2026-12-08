@@ -1,8 +1,10 @@
 #include "ws2812_lighting_driver.hpp"
+#include "../../diagnostics/hooks.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <new>
 #include <esp_log.h>
+#include <esp_timer.h>
 
 ws2812_lighting_driver::~ws2812_lighting_driver() {
   // Never free a payload which a channel that failed to stop can still read.
@@ -45,6 +47,8 @@ esp_err_t ws2812_lighting_driver::reserve_layout_pixels(uint32_t source, size_t 
 esp_err_t ws2812_lighting_driver::init() {
   if (_ready || _channel)
     return ESP_ERR_INVALID_STATE;
+  if (_diagnostic_id == UINT8_MAX)
+    _diagnostic_id = next_diagnostic_id++;
   auto error = reserve_layout_pixels(0, _cfg.led_count);
   if (error != ESP_OK)
     return error;
@@ -142,16 +146,29 @@ esp_err_t ws2812_lighting_driver::show() {
   rmt_transmit_config_t config = {};
   config.flags.queue_nonblocking = true;
   _transmission_pending = true;
+  diagnostics::driver(_diagnostic_id, 6);
+  diagnostics::progress(diagnostics::RMT, diagnostics::RUNNING, 1000);
   auto error = rmt_transmit(_channel, _encoder, _wire_pixels, _capacity * 3, &config);
-  if (error == ESP_OK)
+  if (error == ESP_OK) {
+    diagnostics::driver(_diagnostic_id, 1);
     // 28.8 us/pixel plus reset; allow 100 ms for scheduler and flash latency.
     error = rmt_tx_wait_all_done(_channel, int((_capacity * 29 + 999) / 1000 + 100));
-  if (error == ESP_OK)
-    _transmission_pending = false;
-  else {
-    ESP_LOGW("ws2812", "RMT transmission failed: %s; resetting channel", esp_err_to_name(error));
-    recover_transmission();
   }
+  if (error == ESP_OK) {
+    _transmission_pending = false;
+    diagnostics::driver(_diagnostic_id, 2);
+  } else {
+    diagnostics::driver(_diagnostic_id, 3, error);
+    const auto now = uint64_t(esp_timer_get_time());
+    if (now >= _next_error_log_us) {
+      _next_error_log_us = now + 60000000;
+      ESP_LOGW("ws2812", "RMT transmission failed: %s; resetting channel", esp_err_to_name(error));
+    }
+    const auto recovery_error = recover_transmission();
+    diagnostics::driver(_diagnostic_id, recovery_error == ESP_OK ? 4 : 5, recovery_error);
+  }
+  if (!_transmission_pending)
+    diagnostics::progress(diagnostics::RMT, diagnostics::WAITING, 0, true);
   return error;
 }
 

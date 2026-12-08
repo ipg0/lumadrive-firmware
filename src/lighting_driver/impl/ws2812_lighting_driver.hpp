@@ -45,6 +45,9 @@ public:
   bool _is_ready() const override { return _ready; }
 
 private:
+  inline static uint8_t next_diagnostic_id = 0;
+  uint8_t _diagnostic_id = UINT8_MAX;
+  uint64_t _next_error_log_us = 0;
   bool _standby = false;
   bool _channel_enabled = false;
   bool _transmission_pending = false;

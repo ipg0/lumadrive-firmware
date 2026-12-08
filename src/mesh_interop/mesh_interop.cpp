@@ -1,4 +1,5 @@
 #include "mesh_interop.hpp"
+#include "../diagnostics/hooks.hpp"
 #include "../global_config/global_config.hpp"
 #include "mesh_interop_frame/mesh_interop_frame.hpp"
 #include "mesh_interop_frame/impl/mesh_interop_frame_discover.hpp"
@@ -23,15 +24,21 @@ QueueHandle_t mesh_receive_queue = nullptr;
 void mesh_receive_task(void*) {
   received_frame packet;
   for (;;) {
+    diagnostics::progress(diagnostics::MESH_RX, diagnostics::WAITING, 0);
     if (xQueueReceive(mesh_receive_queue, &packet, portMAX_DELAY) != pdTRUE)
       continue;
+    diagnostics::progress(diagnostics::MESH_RX, diagnostics::RUNNING, 10000);
     auto* frame = mesh_interop_frame_base::parse(packet.data, packet.size, packet.mac);
-    if (!frame)
+    if (!frame) {
+      diagnostics::progress(diagnostics::MESH_RX, diagnostics::WAITING, 0, true);
       continue;
+    }
     frame->received_at_us = packet.received_at;
     frame->handle();
     delete frame;
     matrix_service::wake();
+    diagnostics::add(diagnostics::MESH_RX_PROGRESS);
+    diagnostics::progress(diagnostics::MESH_RX, diagnostics::WAITING, 0, true);
   }
 }
 } // namespace
@@ -39,6 +46,10 @@ void mesh_receive_task(void*) {
 void mesh_interop::handle_esp_now_recv(const esp_now_recv_info_t* esp_now_info, const uint8_t* data,
                                        int data_len) {
   const auto received_at = esp_timer_get_time();
+  diagnostics::add(diagnostics::RX_PACKETS);
+  diagnostics::set(diagnostics::LAST_RX_MS, uint64_t(received_at) / 1000);
+  if (esp_now_info->rx_ctrl)
+    diagnostics::set(diagnostics::RSSI_DBM, uint64_t(int64_t(esp_now_info->rx_ctrl->rssi)));
   if (data_len <= 0 || data_len > ESP_NOW_MAX_DATA_LEN)
     return;
   if (mesh_packet_router().dispatch(esp_now_info->src_addr, data, data_len))
@@ -48,8 +59,12 @@ void mesh_interop::handle_esp_now_recv(const esp_now_recv_info_t* esp_now_info, 
   memcpy(packet.data, data, data_len);
   packet.size = data_len;
   packet.received_at = received_at;
-  if (xQueueSend(mesh_receive_queue, &packet, 0) != pdTRUE)
-    ESP_EARLY_LOGW("mesh_interop", "Receive queue full");
+  diagnostics::progress(diagnostics::MESH_RX, diagnostics::RUNNING, 10000);
+  if (xQueueSend(mesh_receive_queue, &packet, 0) != pdTRUE) {
+    diagnostics::add(diagnostics::RX_DROPS);
+    diagnostics::record(diagnostics::QUEUE_OVERFLOW, 0);
+  }
+  diagnostics::set(diagnostics::RX_HIGH_WATER, uxQueueMessagesWaiting(mesh_receive_queue));
 }
 
 void mesh_interop::heartbeat_timer_cb(void* arg) {
@@ -97,6 +112,11 @@ mesh_interop::mesh_interop() {
                       ? ESP_OK
                       : ESP_ERR_NO_MEM);
   ESP_ERROR_CHECK(esp_now_register_recv_cb(&mesh_interop::handle_esp_now_recv));
+  diagnostics::set(diagnostics::RADIO_STATE, 1);
+  esp_now_register_send_cb([](const esp_now_send_info_t*, esp_now_send_status_t status) {
+    if (status != ESP_NOW_SEND_SUCCESS)
+      diagnostics::add(diagnostics::TX_DELIVERY_FAILURES);
+  });
 
   // add broadcast MAC as peer by default
   if (global_config::instance().is_master_node()) {
@@ -179,12 +199,26 @@ bool mesh_interop::startup_waiting_for_nodes(uint64_t now) {
 
 esp_err_t mesh_interop::set_standby_radio(bool standby) {
   auto err = esp_now_set_wake_window(standby ? 40 : UINT16_MAX);
-  if (err != ESP_OK)
-    return err;
-  err = esp_wifi_connectionless_module_set_wake_interval(
-      standby ? 200 : ESP_WIFI_CONNECTIONLESS_INTERVAL_DEFAULT_MODE);
-  if (err != ESP_OK && standby)
-    esp_now_set_wake_window(UINT16_MAX);
+  if (err == ESP_OK) {
+    err = esp_wifi_connectionless_module_set_wake_interval(
+        standby ? 200 : ESP_WIFI_CONNECTIONLESS_INTERVAL_DEFAULT_MODE);
+    if (err != ESP_OK && standby)
+      esp_now_set_wake_window(UINT16_MAX);
+  }
+  static unsigned failures = 0;
+  if (err == ESP_OK) {
+    diagnostics::set(diagnostics::RADIO_STATE, standby ? 2 : 1);
+    if (failures) {
+      diagnostics::add(diagnostics::RADIO_RECONNECTS);
+      diagnostics::record(diagnostics::RECOVERY_SUCCEEDED, 3);
+    }
+    failures = 0;
+  } else {
+    diagnostics::set(diagnostics::RADIO_STATE, 3);
+    diagnostics::record(diagnostics::RECOVERY_FAILED, 3, err);
+    if (++failures >= 3)
+      diagnostics::fault(diagnostics::RADIO_FAILED);
+  }
   return err;
 }
 
@@ -196,6 +230,8 @@ void mesh_interop::expire_discovery(int64_t now) {
 }
 
 esp_err_t mesh_interop::start_discovery_impl() {
+  if (!diagnostics::operation_gate(diagnostics::DISCOVERY, true))
+    return ESP_ERR_INVALID_STATE;
   this->_discovery_mode = true;
   _discovery_started_at = esp_timer_get_time();
 
@@ -232,6 +268,7 @@ esp_err_t mesh_interop::start_discovery() {
 }
 
 esp_err_t mesh_interop::finish_discovery_impl() {
+  diagnostics::operation_gate(diagnostics::DISCOVERY, false);
   this->_discovery_mode = false;
 
   if (global_config::instance().is_master_node()) {
@@ -444,6 +481,7 @@ esp_err_t mesh_interop::sync_slave_node(const uint8_t mac[ESP_NOW_ETH_ALEN]) {
   }
 
   this->_node_last_synced_at[slave_node_index] = esp_timer_get_time();
+  diagnostics::peer(mac, diagnostics::PEER_HEARTBEAT);
   ESP_LOGI("mesh_interop", "Synced slave node %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1],
            mac[2], mac[3], mac[4], mac[5]);
 

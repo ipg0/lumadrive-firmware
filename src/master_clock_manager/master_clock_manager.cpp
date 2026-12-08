@@ -1,4 +1,5 @@
 #include "master_clock_manager.hpp"
+#include "../diagnostics/hooks.hpp"
 #include "../global_config/global_config.hpp"
 #include <esp_log.h>
 #include <esp_random.h>
@@ -22,6 +23,8 @@ master_clock_manager::master_clock_manager()
       _session((uint64_t(esp_random()) << 32) | esp_random()), _synchronized(false) {
   if (!_session)
     _session = 1;
+  if (global_config::instance().is_master_node())
+    diagnostics::set(diagnostics::MASTER_SESSION, _session);
 }
 
 uint64_t master_clock_manager::session() {
@@ -44,19 +47,29 @@ void master_clock_manager::synchronize(int64_t timestamp_us, int64_t received_at
   }
 
   const int64_t current_time_us = received_at_us ? received_at_us : esp_timer_get_time();
+  auto reject = [](uint32_t reason) {
+    diagnostics::add(diagnostics::HEARTBEAT_REJECTS);
+    diagnostics::set(diagnostics::SYNC_REJECT_REASON, reason);
+    diagnostics::record(diagnostics::HEARTBEAT_REJECTED, reason);
+  };
   if (!session || timestamp_us <= 0 || timestamp_us > MAX_CLOCK_US || current_time_us < 0 ||
-      current_time_us > MAX_CLOCK_US)
+      current_time_us > MAX_CLOCK_US) {
+    reject(1);
     return;
+  }
   if (session != _session) {
     for (auto retired : _retired_sessions)
-      if (retired == session)
+      if (retired == session) {
+        reject(2);
         return;
+      }
     _retired_sessions[_retired_index++ % 4] = _session;
   }
   if (session == _session && timestamp_us <= _last_master_timestamp) {
     ESP_LOGW("master_clock_manager",
              "Received a timestamp that is earlier than the last sync time, "
              "ignoring");
+    reject(3);
     return;
   }
 
@@ -79,6 +92,7 @@ void master_clock_manager::synchronize(int64_t timestamp_us, int64_t received_at
       if (local_delta < RESYNC_AFTER_US || difference > RESYNC_AFTER_US || !confirmed) {
         _candidate_master_timestamp = timestamp_us;
         _candidate_received_at = current_time_us;
+        reject(4);
         return;
       }
     }
@@ -89,7 +103,13 @@ void master_clock_manager::synchronize(int64_t timestamp_us, int64_t received_at
   this->_last_sync_absolute_time_us = current_time_us;
   _last_master_timestamp = timestamp_us;
   _candidate_master_timestamp = _candidate_received_at = 0;
+  if (_session != session) {
+    diagnostics::add(diagnostics::SESSION_CHANGES);
+    diagnostics::record(diagnostics::SESSION_CHANGED, uint32_t(session), uint32_t(session >> 32));
+  }
   _session = session;
+  diagnostics::set(diagnostics::MASTER_SESSION, session);
+  diagnostics::set(diagnostics::LAST_SYNC_MS, uint64_t(current_time_us) / 1000);
 }
 
 int64_t master_clock_manager::get_master_time() { return get_master_time_at(esp_timer_get_time()); }

@@ -1,6 +1,7 @@
 #include "mesh_interop/mesh_interop.hpp"
 #include "mesh_interop/mesh_interop_frame/mesh_interop_frame.hpp"
 #include "global_config/global_config.hpp"
+#include "diagnostics/hooks.hpp"
 #include <nvs.h>
 #include <cassert>
 #include <cstdio>
@@ -17,6 +18,8 @@ const uint8_t slave_mac[6] = {2, 2, 3, 4, 5, 6};
 const uint8_t offline_mac[6] = {4, 2, 3, 4, 5, 6};
 unsigned heartbeat_count = 0;
 bool simulate_windows = false, window_received = false;
+bool reject_wake_window = false;
+diagnostics::reset_cause fault_reason = diagnostics::UNKNOWN;
 int window_phase_ms = 0;
 void tick(int64_t at) {
   now = at;
@@ -56,7 +59,7 @@ esp_err_t esp_now_add_peer(const esp_now_peer_info_t* peer) {
   return ESP_OK;
 }
 esp_err_t esp_now_del_peer(const uint8_t*) { return ESP_OK; }
-esp_err_t esp_now_set_wake_window(uint16_t) { return ESP_OK; }
+esp_err_t esp_now_set_wake_window(uint16_t) { return reject_wake_window ? ESP_FAIL : ESP_OK; }
 esp_err_t esp_now_send(const uint8_t* destination, const uint8_t* bytes, size_t size) {
   assert(size >= sizeof(mesh_interop_frame_base::serialized_frame_t));
   const auto* frame = reinterpret_cast<const mesh_interop_frame_base::serialized_frame_t*>(bytes);
@@ -115,6 +118,15 @@ int main() {
     assert(window_received);
     assert(heartbeat_count >= 50 && heartbeat_count < 60);
   }
+  diagnostics::callbacks.fault = [](diagnostics::reset_cause reason) { fault_reason = reason; };
+  reject_wake_window = true;
+  assert(mesh.set_standby_radio(true) == ESP_FAIL);
+  assert(mesh.set_standby_radio(true) == ESP_FAIL);
+  assert(fault_reason == diagnostics::UNKNOWN);
+  assert(mesh.set_standby_radio(true) == ESP_FAIL);
+  assert(fault_reason == diagnostics::RADIO_FAILED);
+  reject_wake_window = false;
+  assert(mesh.set_standby_radio(true) == ESP_OK);
   std::puts("Mesh: discovery lifecycle without timer leaks and recovery bursts across all RX "
             "phases passed.");
 }

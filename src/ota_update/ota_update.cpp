@@ -1,4 +1,6 @@
 #include "ota_update.hpp"
+#include "diagnostics/hooks.hpp"
+#include "diagnostics/diagnostics.hpp"
 #include "mesh_ota.hpp"
 #include "global_config/global_config.hpp"
 #include "mesh_interop/mesh_interop.hpp"
@@ -30,6 +32,7 @@ QueueHandle_t queue = nullptr;
 std::atomic<uint32_t> generation{0};
 std::mutex status_mutex;
 transfer_status published;
+bool diagnostic_session = false;
 
 uint32_t get32(const uint8_t* p) {
   return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -47,6 +50,15 @@ uint32_t update_crc(uint32_t crc, const uint8_t* p, size_t size) {
   return crc;
 }
 void publish(const transfer_status& s) {
+  const bool busy = s.stage == RECEIVING || s.stage == COMPLETE || s.stage == SELECTED;
+  if (busy != diagnostic_session) {
+    diagnostics::operation_gate(diagnostics::OTA, busy);
+    diagnostic_session = busy;
+    diagnostics::record(busy                ? diagnostics::OTA_STARTED
+                        : s.stage == FAILED ? diagnostics::OTA_FAILED
+                                            : diagnostics::OTA_COMPLETED,
+                        s.error);
+  }
   std::lock_guard<std::mutex> lock(status_mutex);
   published = s;
 }
@@ -76,7 +88,7 @@ void worker(void*) {
   packet p{};
   for (;;) {
     if (xQueueReceive(queue, &p, pdMS_TO_TICKS(250)) != pdTRUE) {
-      if (s.stage == RECEIVING &&
+      if ((s.stage == RECEIVING || s.stage == COMPLETE || s.stage == SELECTED) &&
           (owner != generation.load() || uint64_t(esp_timer_get_time()) - touched >= TIMEOUT_US)) {
         if (remote) {
           uint8_t command[5] = {ABORT}, ignored[16];
@@ -90,6 +102,7 @@ void worker(void*) {
       }
       continue;
     }
+    diagnostics::operation_lease packet_lease(diagnostics::OTA);
     if (p.generation != generation.load())
       continue;
     if (s.stage == RECEIVING && owner != p.generation) {
@@ -227,7 +240,7 @@ void worker(void*) {
       publish(s);
     } else if (id == s.id && s.stage == SELECTED && b[0] == REBOOT && p.size == 5) {
       vTaskDelay(pdMS_TO_TICKS(1000));
-      esp_restart();
+      diagnostics::restart(diagnostics::OTA_COMPLETE);
     }
   }
 }
@@ -247,11 +260,16 @@ esp_err_t init() {
 bool submit(const uint8_t* data, size_t size) {
   if (!queue || !data || !size || size > 512)
     return false;
+  if (!diagnostics::operation_gate(diagnostics::OTA, true))
+    return false;
   packet p{};
   p.generation = generation.load();
   p.size = size;
   std::memcpy(p.bytes, data, size);
-  return xQueueSend(queue, &p, 0) == pdTRUE;
+  const bool queued = xQueueSend(queue, &p, 0) == pdTRUE;
+  if (!queued)
+    diagnostics::operation_gate(diagnostics::OTA, false);
+  return queued;
 }
 void disconnect() { ++generation; }
 void status(uint8_t* out) {
