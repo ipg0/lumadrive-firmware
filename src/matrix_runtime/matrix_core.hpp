@@ -117,6 +117,8 @@ heap_object<animation_definitions> make_definitions(const matrix_config& config,
 heap_object<animation_definitions> make_definitions(const runtime_config& config,
                                                     const uint8_t* node_mac, uint64_t session,
                                                     uint64_t revision);
+std::vector<uint8_t> encode_definitions(const runtime_config& config, const uint8_t* node_mac,
+                                        uint64_t session, uint64_t revision);
 
 // One reusable instance per layer; commands and snapshots never evaluate rules.
 class player {
@@ -128,6 +130,8 @@ public:
   bool prepare(const runtime_config& config, const uint8_t* node_mac, uint64_t session,
                uint64_t revision);
   bool prepare(const player& source);
+  bool prepare_encoded(const uint8_t* bytes, size_t size, uint64_t expected_session = 0,
+                       uint64_t expected_revision = 0);
   // Prepare a single temporary layer against an existing node's layout.
   bool prepare_preview(const playback_definitions& layout, const matrix_effect& effect);
   void set_signal_lookup(bool (*lookup)(void*, uint64_t, uint32_t, uint64_t, float&), void* arg) {

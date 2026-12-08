@@ -12,6 +12,8 @@ public:
   virtual ~rgb_lighting_driver() = default;
   virtual esp_err_t init() = 0;
   virtual esp_err_t deinit() = 0;
+  // Hardware drivers release peripheral power locks while keeping allocations.
+  virtual esp_err_t set_standby(bool) { return ESP_OK; }
   virtual lighting_driver_kind get_kind() const { return lighting_driver_kind::UNKNOWN; }
   virtual lighting_driver_kind get_layout_source_kind(uint32_t) const { return get_kind(); }
   virtual size_t get_layout_source_count() const { return 1; }

@@ -16,5 +16,6 @@ fi
   -I test/test_shift_register_driver/stubs -I test/test_animation_trigger_table/stubs -I src \
   test/test_shift_register_driver/test_registry.cpp src/color/color.cpp \
   src/lighting_driver/impl/ws2812_lighting_driver.cpp \
+  src/node_power/node_power.cpp \
   src/lighting_driver/impl/bcm_74hc595_lighting_driver.cpp -o "$test_binary"
 "$test_binary"

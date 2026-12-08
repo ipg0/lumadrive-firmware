@@ -10,6 +10,8 @@ esp_err_t init();
 bool receive(const uint8_t mac[6], const uint8_t* data, size_t size);
 bool upload(uint16_t connection, const uint8_t* data, size_t size);
 void disconnect(uint16_t connection);
+// Notify after processing a mesh control frame (heartbeat/discovery).
+void wake();
 mesh_interop_MatrixStatus status();
 size_t read_status(uint8_t* destination, size_t capacity);
 size_t read_layout_response(uint8_t* destination, size_t capacity);

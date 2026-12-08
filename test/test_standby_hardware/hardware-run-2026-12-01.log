@@ -1,0 +1,42 @@
+I (6895) standby_test: PASS: unpaired discovery stays awake beyond timeout
+I (6895) mesh_interop: Discovery finished, master node: 02:4C:55:4D:41:01
+I (6895) mesh_interop: Interop is configured, saving _state to NVS
+I (11695) standby_test: PASS: paired slave stays active before five-second deadline
+I (11925) matrix: Controller timed out; outputs off and node in standby
+I (11925) standby_test: PASS: paired slave enters standby at five seconds
+I (11925) standby_test: PASS: standby discards playback and identification
+I (13135) standby_test: Standby wake interval events in 1.2 seconds: 6
+I (13135) standby_test: PASS: radio emits wake events at roughly 200 ms intervals
+I (13135) standby_test: PASS: synthetic heartbeat parsed
+W (13135) mesh_interop: Received HEARTBEAT frame from a master node that does not match the configured master node, ignoring
+I (13145) standby_test: PASS: heartbeat handler completed
+I (13155) standby_test: PASS: foreign controller heartbeat ignored
+I (13165) standby_test: PASS: synthetic heartbeat parsed
+I (13165) standby_test: PASS: heartbeat handler completed
+I (13175) standby_test: PASS: configured controller heartbeat accepted
+I (13185) matrix: Controller heartbeat received; recovering playback
+I (13185) standby_test: PASS: heartbeat wakes slave while awaiting fresh playback
+I (17935) standby_test: PASS: paired slave stays active before five-second deadline
+I (18135) matrix: Controller timed out; outputs off and node in standby
+I (18135) standby_test: PASS: paired slave enters standby at five seconds
+I (18135) standby_test: PASS: standby discards playback and identification
+I (19335) standby_test: Standby wake interval events in 1.2 seconds: 6
+I (19335) standby_test: PASS: radio emits wake events at roughly 200 ms intervals
+I (19335) standby_test: PASS: synthetic heartbeat parsed
+W (19335) mesh_interop: Received HEARTBEAT frame from a master node that does not match the configured master node, ignoring
+I (19345) standby_test: PASS: heartbeat handler completed
+I (19355) standby_test: PASS: foreign controller heartbeat ignored
+I (19365) standby_test: PASS: synthetic heartbeat parsed
+I (19365) standby_test: PASS: heartbeat handler completed
+I (19375) standby_test: PASS: configured controller heartbeat accepted
+I (19385) matrix: Controller heartbeat received; recovering playback
+I (19385) standby_test: PASS: heartbeat wakes slave while awaiting fresh playback
+I (24145) standby_test: PASS: paired slave stays active before five-second deadline
+I (24335) matrix: Controller timed out; outputs off and node in standby
+I (24335) standby_test: PASS: paired slave enters standby at five seconds
+I (24335) standby_test: PASS: standby discards playback and identification
+I (25545) standby_test: Standby wake interval events in 1.2 seconds: 6
+I (25545) standby_test: PASS: radio emits wake events at roughly 200 ms intervals
+I (25565) standby_test: PASS: discovery wakes a standby slave
+I (31555) standby_test: PASS: discovery remains awake after previous sync expires
+I (31555) standby_test: ALL CHECKS PASSED: 3 standby cycles, 2 heartbeat recoveries, discovery wake

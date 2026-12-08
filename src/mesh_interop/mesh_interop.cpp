@@ -7,6 +7,7 @@
 #include <esp_wifi.h>
 #include <nvs.h>
 #include "packet_router.hpp"
+#include "../matrix_runtime/matrix_service.hpp"
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -30,6 +31,7 @@ void mesh_receive_task(void*) {
     frame->received_at_us = packet.received_at;
     frame->handle();
     delete frame;
+    matrix_service::wake();
   }
 }
 } // namespace

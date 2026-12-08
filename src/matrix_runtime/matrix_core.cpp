@@ -219,9 +219,11 @@ std::array<animation_keyframe, MAX_ANIMATION_KEYFRAMES> effect_keyframes(const m
   return frames;
 }
 bool uses_modulation(const matrix_effect& effect) {
-  return effect.kind != mesh_interop_MatrixEffect_Kind_STATIC_COLOR && effect.has_modulation;
+  return enum_value(effect.kind) != mesh_interop_MatrixEffect_Kind_STATIC_COLOR &&
+         effect.has_modulation;
 }
 const char* validate_effect(const matrix_effect& e) {
+  const auto kind = enum_value(e.kind);
   if (uses_modulation(e) && !valid_modulation(e.modulation))
     return "Invalid animation modulation";
   if (e.red > 255 || e.green > 255 || e.blue > 255 || e.alpha > 255)
@@ -230,10 +232,9 @@ const char* validate_effect(const matrix_effect& e) {
     return "Too many keyframes";
   if (e.gradient_colors_count > MAX_GRADIENT_COLORS)
     return "Too many gradient colors";
-  if (e.gradient_colors_count && e.kind != mesh_interop_MatrixEffect_Kind_FLOWING_GRADIENT &&
-      e.kind != mesh_interop_MatrixEffect_Kind_BREATHE)
+  if (e.gradient_colors_count && kind != mesh_interop_MatrixEffect_Kind_FLOWING_GRADIENT &&
+      kind != mesh_interop_MatrixEffect_Kind_BREATHE)
     return "Palette colors require a gradient or breathe effect";
-  const auto kind = enum_value(e.kind);
   if ((e.has_region_start && e.region_start >= 65536) ||
       (e.has_region_end && (!e.region_end || e.region_end > 65536)) ||
       (e.has_region_start && e.has_region_end && e.region_start >= e.region_end))
@@ -722,6 +723,27 @@ bool valid_node_definition_size(const config_type& c, const uint8_t* mac) {
   pb_ostream_t size = PB_OSTREAM_SIZING;
   return write_playback_definitions(size, d, effects) && size.bytes_written <= MAX_BYTES;
 }
+std::vector<uint8_t> encode_definitions(const runtime_config& c, const uint8_t* mac,
+                                        uint64_t session, uint64_t revision) {
+  playback_definitions d(c, mac, session, revision);
+  if (d.layers_count > 32 || d.output_mappings_count > MAX_SOURCES_PER_NODE ||
+      d.gpio_inputs_count > 32)
+    return {};
+  std::array<const matrix_effect*, 32> effects{};
+  for (size_t i = 0; i < d.layers_count; ++i) {
+    effects[i] = lookup(c.effects.data(), c.effects_count, c.entries[i].effect_id);
+    if (!effects[i])
+      return {};
+  }
+  pb_ostream_t size = PB_OSTREAM_SIZING;
+  if (!write_playback_definitions(size, d, effects) || size.bytes_written > MAX_BYTES)
+    return {};
+  std::vector<uint8_t> result(size.bytes_written);
+  auto stream = pb_ostream_from_buffer(result.data(), result.size());
+  if (!write_playback_definitions(stream, d, effects))
+    return {};
+  return result;
+}
 bool player::prepare(const animation_definitions& d) {
   if (d.schema_version != SCHEMA_VERSION || d.layers_count > 32)
     return false;
@@ -732,6 +754,104 @@ bool player::prepare(const animation_definitions& d) {
     effects[i] = &d.layers[i].effect;
   }
   return prepare(playback_definitions(d), effects);
+}
+bool player::prepare_encoded(const uint8_t* bytes, size_t size, uint64_t expected_session,
+                             uint64_t expected_revision) {
+  if (!bytes || !size || size > MAX_BYTES)
+    return false;
+  playback_definitions definitions;
+  std::array<heap_object<mesh_interop_AnimationLayer>, 32> layers;
+  std::array<const matrix_effect*, 32> effects{};
+  uint64_t schema = 0;
+  bool has_center = false;
+  auto stream = pb_istream_from_buffer(bytes, size);
+  while (stream.bytes_left) {
+    pb_wire_type_t wire;
+    uint32_t tag;
+    bool eof;
+    if (!pb_decode_tag(&stream, &wire, &tag, &eof) || !tag)
+      return false;
+    if (tag == mesh_interop_AnimationDefinitions_schema_version_tag ||
+        tag == mesh_interop_AnimationDefinitions_master_session_tag ||
+        tag == mesh_interop_AnimationDefinitions_revision_tag ||
+        tag == mesh_interop_AnimationDefinitions_canvas_size_tag ||
+        tag == mesh_interop_AnimationDefinitions_center_index_tag) {
+      uint64_t value;
+      if (wire != PB_WT_VARINT || !pb_decode_varint(&stream, &value))
+        return false;
+      if (tag == mesh_interop_AnimationDefinitions_schema_version_tag)
+        schema = value;
+      else if (tag == mesh_interop_AnimationDefinitions_master_session_tag)
+        definitions.master_session = value;
+      else if (tag == mesh_interop_AnimationDefinitions_revision_tag)
+        definitions.revision = value;
+      else {
+        if (value > UINT32_MAX)
+          return false;
+        if (tag == mesh_interop_AnimationDefinitions_canvas_size_tag)
+          definitions.canvas_size = value;
+        else {
+          has_center = true;
+          definitions.center_index = value;
+        }
+      }
+    } else if (tag == mesh_interop_AnimationDefinitions_layers_tag) {
+      if (wire != PB_WT_STRING || definitions.layers_count == layers.size())
+        return false;
+      auto layer = make_heap_object<mesh_interop_AnimationLayer>();
+      pb_istream_t message;
+      if (!layer || !pb_make_string_substream(&stream, &message) ||
+          !pb_decode(&message, mesh_interop_AnimationLayer_fields, layer.get()) ||
+          !pb_close_string_substream(&stream, &message) || !layer->has_effect)
+        return false;
+      const auto index = definitions.layers_count++;
+      definitions.layers[index] = {layer->entry_id, layer->priority, layer->order,
+                                   layer->opaque_background};
+      effects[index] = &layer->effect;
+      layers[index] = std::move(layer);
+    } else if (tag == mesh_interop_AnimationDefinitions_gpio_inputs_tag) {
+      auto add = [&](pb_istream_t& input) {
+        uint64_t value;
+        if (definitions.gpio_inputs_count == definitions.gpio_inputs.size() ||
+            !pb_decode_varint(&input, &value) || value > UINT32_MAX)
+          return false;
+        definitions.gpio_inputs[definitions.gpio_inputs_count++] = value;
+        return true;
+      };
+      if (wire == PB_WT_VARINT) {
+        if (!add(stream))
+          return false;
+      } else if (wire == PB_WT_STRING) {
+        pb_istream_t packed;
+        if (!pb_make_string_substream(&stream, &packed))
+          return false;
+        while (packed.bytes_left)
+          if (!add(packed))
+            return false;
+        if (!pb_close_string_substream(&stream, &packed))
+          return false;
+      } else
+        return false;
+    } else if (tag == mesh_interop_AnimationDefinitions_output_mappings_tag) {
+      if (wire != PB_WT_STRING ||
+          definitions.output_mappings_count == definitions.output_mappings.size())
+        return false;
+      pb_istream_t message;
+      auto& mapping = definitions.output_mappings[definitions.output_mappings_count++];
+      if (!pb_make_string_substream(&stream, &message) ||
+          !pb_decode(&message, mesh_interop_AnimationOutputMapping_fields, &mapping) ||
+          !pb_close_string_substream(&stream, &message))
+        return false;
+    } else if (!pb_skip_field(&stream, wire))
+      return false;
+  }
+  if (schema != SCHEMA_VERSION ||
+      (expected_session && definitions.master_session != expected_session) ||
+      (expected_revision && definitions.revision != expected_revision))
+    return false;
+  if (!has_center)
+    definitions.center_index = definitions.canvas_size / 2;
+  return prepare(definitions, effects);
 }
 bool player::prepare_preview(const playback_definitions& layout, const matrix_effect& effect) {
   auto preview = layout;
@@ -838,11 +958,8 @@ bool player::prepare(const playback_definitions& d,
   return true;
 }
 bool player::prepare(const player& source) {
-  auto d = make_heap_object<animation_definitions>();
-  return d &&
-         decode(mesh_interop_AnimationDefinitions_fields, d.get(), source._definition_bytes.data(),
-                source._definition_bytes.size()) &&
-         prepare(*d);
+  return prepare_encoded(source._definition_bytes.data(), source._definition_bytes.size(),
+                         source._definitions.master_session, source._definitions.revision);
 }
 bool player::enqueue(const animation_command& c) {
   if (c.master_session != _definitions.master_session || c.revision != _definitions.revision ||

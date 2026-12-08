@@ -4,6 +4,12 @@
 #include "test_main.cpp"
 #include <limits>
 #undef main
+static bool reject_definition_allocation = false;
+static bool reject_player_allocation = false;
+static bool reject_test_allocation(size_t size) {
+  return (reject_definition_allocation && size == sizeof(matrix::animation_definitions)) ||
+         (reject_player_allocation && size == sizeof(matrix::player));
+}
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 // Existing ESP-NOW frame headers use the ESP-IDF flexible-array extension.
@@ -14,18 +20,27 @@ uint64_t fake_now = 1000000;
 int64_t fake_clock_offset = 0;
 uint64_t fake_session = 10;
 bool fake_synchronized = true, fake_mesh_master = true;
+bool fake_two_nodes = false;
+const uint8_t second_slave_mac[6] = {6, 1, 2, 3, 4, 5};
 uint64_t fake_last_sync = 0;
 uint64_t fake_startup_at = 0;
 bool fake_radio_standby = false;
+bool fake_cpu_standby = false;
+esp_err_t node_power::set_standby(bool standby) {
+  fake_cpu_standby = standby;
+  return ESP_OK;
+}
 bool fake_discovery = false;
 bool fake_peer_online = true;
 bool fail_commit = false;
 std::vector<uint8_t> stored, staged;
 struct transmission {
   uint8_t mac[6];
+  uint8_t source[6];
   std::vector<uint8_t> bytes;
 };
 std::deque<transmission> network;
+const uint8_t* radio_sender = nullptr;
 int64_t esp_timer_get_time() { return fake_now; }
 uint32_t esp_random() {
   static uint32_t id = 100;
@@ -35,6 +50,8 @@ esp_err_t esp_now_send(const uint8_t* mac, const uint8_t* bytes, size_t size) {
   assert(size <= 250);
   transmission t{};
   memcpy(t.mac, mac, 6);
+  if (radio_sender)
+    memcpy(t.source, radio_sender, 6);
   t.bytes.assign(bytes, bytes + size);
   network.push_back(std::move(t));
   return ESP_OK;
@@ -84,7 +101,9 @@ esp_err_t mesh_interop::set_standby_radio(bool standby) {
   fake_radio_standby = standby;
   return ESP_OK;
 }
-bool mesh_interop::slave_node_exists(const uint8_t* mac) { return !memcmp(mac, slave_mac, 6); }
+bool mesh_interop::slave_node_exists(const uint8_t* mac) {
+  return !memcmp(mac, slave_mac, 6) || (fake_two_nodes && !memcmp(mac, second_slave_mac, 6));
+}
 bool mesh_interop::master_node_matches(const uint8_t* mac) { return !memcmp(mac, master_mac, 6); }
 mesh_interop::mesh_interop_state_result_t mesh_interop::get_state() {
   mesh_interop_state_result_t s{};
@@ -94,6 +113,11 @@ mesh_interop::mesh_interop_state_result_t mesh_interop::get_state() {
   s.nodes_count = 1;
   memcpy(s.nodes[0].mac, fake_mesh_master ? slave_mac : master_mac, 6);
   s.nodes[0].last_synced_at = fake_peer_online ? fake_now : 0;
+  if (fake_two_nodes && fake_mesh_master) {
+    s.nodes_count = 2;
+    memcpy(s.nodes[1].mac, second_slave_mac, 6);
+    s.nodes[1].last_synced_at = fake_peer_online ? fake_now : 0;
+  }
   return s;
 }
 namespace connected_lighting_drivers {
@@ -505,6 +529,18 @@ void test_command_retry_gap_and_snapshot_overflow() {
   state = slave.local->snapshot(d, 0, 0);
   assert(state.states[0].started_at_us == edge.at + LEAD_US);
 
+  // A long-lived stream must continue across the 32-bit sequence boundary.
+  master.peers[0].sequence = UINT32_MAX;
+  slave.local_sequence = UINT32_MAX;
+  edge.at = fake_now;
+  assert(xQueueSend(matrix_service::gpio_queue, &edge, 0) == pdTRUE);
+  cycles(master, slave, 30);
+  assert(master.peers[0].ready && master.peers[0].sequence == 0 && slave.local_sequence == 0 &&
+         master.peers[0].commands.empty());
+  assert(matrix_service::next_gpio_sequence(UINT32_MAX) == 1);
+  assert(matrix_service::sequence_after(1, UINT32_MAX));
+  assert(!matrix_service::sequence_after(UINT32_MAX, 1));
+
   auto& peer = master.peers[0];
   peer.ready = false;
   peer.snapshotting = true;
@@ -686,6 +722,162 @@ void test_mode_switch_deployment() {
   staged.clear();
   network.clear();
 }
+void test_redeployment_keeps_rainbow_phase_synchronized() {
+  stored.clear();
+  staged.clear();
+  network.clear();
+  service master, slave;
+  configure_node(master, true);
+  configure_node(slave, false);
+  auto config = fixture();
+  config.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  config.effects[0].kind = mesh_interop_MatrixEffect_Kind_RAINBOW;
+  config.effects[0].duration_ms = 0;
+  config.effects[0].period_ms = 4000;
+  config.layout[1] = layout_row(master_mac, mesh_interop_MatrixDriver_DRIVER_1, 0, 1);
+  config.layout_count = 2;
+  config.modes_count = 1;
+  config.modes[0].id = 1;
+  strcpy(config.modes[0].name, "Night");
+  auto connected_cycles = [&](unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+      fake_now += 10000;
+      master.master_step(fake_now, fake_now);
+      master.transfer_step(fake_now);
+      fake_mesh_master = false;
+      slave.slave_step(fake_now);
+      fake_mesh_master = true;
+      bool drop = false;
+      deliver(master, slave, drop);
+      master.playback_step(fake_now);
+      slave.playback_step(fake_now);
+    }
+  };
+  upload(master, config, 810);
+  reject_definition_allocation = true;
+  connected_cycles(250);
+  reject_definition_allocation = false;
+  assert(master.local && slave.local && master.peers[0].ready);
+  const auto initial = master.local->snapshot(master.local->definitions(), 0, 0);
+  assert(initial.states[0].active);
+  for (unsigned revision = 0; revision < 2; ++revision) {
+    if (revision)
+      config.active_mode_id = 1;
+    upload(master, config, 811 + revision);
+    reject_definition_allocation = true;
+    connected_cycles(300);
+    reject_definition_allocation = false;
+    assert(master.local && slave.local && master.peers[0].ready);
+    const auto local = master.local->snapshot(master.local->definitions(), 0, 0);
+    const auto remote = slave.local->snapshot(slave.local->definitions(), 0, 0);
+    assert(local.revision == remote.revision);
+    assert(local.states_count == 1 && remote.states_count == 1);
+    assert(local.states[0].active && remote.states[0].active);
+    assert(local.states[0].started_at_us == remote.states[0].started_at_us);
+    assert(local.states[0].started_at_us != initial.states[0].started_at_us);
+  }
+  stored.clear();
+  staged.clear();
+  network.clear();
+}
+void test_replacement_snapshot_uses_prepared_player() {
+  service slave;
+  configure_node(slave, false);
+  auto config = fixture();
+  config.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  config.effects[0].kind = mesh_interop_MatrixEffect_Kind_RAINBOW;
+  config.effects[0].duration_ms = 0;
+  config.effects[0].period_ms = 4000;
+  slave.local = make_heap_object<player>(resolve);
+  slave.pending_player = make_heap_object<player>(resolve);
+  assert(slave.local->prepare(config, slave_mac, 10, 1));
+  assert(slave.pending_player->prepare(config, slave_mac, 10, 2));
+  const auto* old_player = slave.local.get();
+  const auto* staged_player = slave.pending_player.get();
+  animation_snapshot snapshot{};
+  snapshot.master_session = 10;
+  snapshot.revision = 2;
+  snapshot.activate_at_us = fake_now + 100000;
+  snapshot.states_count = 1;
+  snapshot.states[0].active = true;
+  snapshot.states[0].started_at_us = snapshot.activate_at_us;
+  snapshot.states[0].entry_id = 99;
+  auto invalid_bytes = encode(mesh_interop_AnimationSnapshot_fields, &snapshot);
+  assert(slave.radio_rx.begin(800, invalid_bytes.size(),
+                              crc32(invalid_bytes.data(), invalid_bytes.size()), fake_now));
+  assert(slave.radio_rx.append(800, 0, invalid_bytes.data(), invalid_bytes.size(), fake_now));
+  slave.inbound_kind = 2;
+  slave.inbound_revision = 2;
+  assert(!slave.install_received());
+  assert(slave.local.get() == old_player && slave.pending_player.get() == staged_player &&
+         !slave.pending_snapshot);
+  const auto before = staged_player->snapshot(staged_player->definitions(), 0, 0);
+  assert(!before.states[0].active);
+  snapshot.states[0].entry_id = 4;
+  auto bytes = encode(mesh_interop_AnimationSnapshot_fields, &snapshot);
+  assert(slave.radio_rx.begin(801, bytes.size(), crc32(bytes.data(), bytes.size()), fake_now));
+  assert(slave.radio_rx.append(801, 0, bytes.data(), bytes.size(), fake_now));
+  slave.inbound_kind = 2;
+  slave.inbound_revision = 2;
+  reject_definition_allocation = true;
+  const bool installed = slave.install_received();
+  reject_definition_allocation = false;
+  assert(installed && slave.local.get() == old_player &&
+         slave.pending_player.get() == staged_player);
+  assert(slave.pending_snapshot &&
+         slave.pending_snapshot->activate_at_us == snapshot.activate_at_us);
+  assert(slave.radio_rx.begin(803, invalid_bytes.size(),
+                              crc32(invalid_bytes.data(), invalid_bytes.size()), fake_now));
+  assert(slave.radio_rx.append(803, 0, invalid_bytes.data(), invalid_bytes.size(), fake_now));
+  assert(!slave.install_received());
+  assert(slave.pending_snapshot &&
+         slave.pending_snapshot->activate_at_us == snapshot.activate_at_us);
+  slave.playback_step(snapshot.activate_at_us);
+  const auto state = slave.local->snapshot(slave.local->definitions(), 0, 0);
+  assert(state.revision == 2 && state.states[0].active &&
+         state.states[0].started_at_us == snapshot.activate_at_us);
+}
+void test_node_definitions_and_recovery_without_maximum_definition_allocation() {
+  service slave;
+  configure_node(slave, false);
+  auto config = fixture();
+  config.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  config.effects[0].kind = mesh_interop_MatrixEffect_Kind_RAINBOW;
+  config.effects[0].duration_ms = 0;
+  config.effects[0].period_ms = 4000;
+  auto definitions = make_definitions(config, slave_mac, 10, 2);
+  assert(definitions);
+  auto bytes = encode(mesh_interop_AnimationDefinitions_fields, definitions.get());
+  assert(!bytes.empty());
+  const runtime_config compact(config);
+  assert(encode_definitions(compact, slave_mac, 10, 2) == bytes);
+  definitions.reset();
+  slave.local = make_heap_object<player>(resolve);
+  assert(slave.local->prepare(config, slave_mac, 10, 1));
+  assert(slave.radio_rx.begin(802, bytes.size(), crc32(bytes.data(), bytes.size()), fake_now));
+  assert(slave.radio_rx.append(802, 0, bytes.data(), bytes.size(), fake_now));
+  slave.inbound_kind = 1;
+  slave.inbound_revision = 2;
+  reject_definition_allocation = true;
+  const bool installed = slave.install_received();
+  reject_definition_allocation = false;
+  assert(installed && slave.pending_player && slave.pending_player->definitions().revision == 2);
+  assert(slave.pending_player->definition_bytes() == bytes);
+  const auto* staged = slave.pending_player.get();
+  reject_player_allocation = true;
+  const bool duplicate = slave.install_received();
+  reject_player_allocation = false;
+  assert(duplicate && slave.pending_player.get() == staged);
+  player copy(resolve);
+  reject_definition_allocation = true;
+  const bool recovered = copy.prepare(*slave.pending_player);
+  reject_definition_allocation = false;
+  assert(recovered && copy.definition_bytes() == bytes);
+  auto truncated = bytes;
+  truncated.pop_back();
+  player invalid(resolve);
+  assert(!invalid.prepare_encoded(truncated.data(), truncated.size()));
+}
 void slave_tick(service& slave) {
   fake_mesh_master = false;
   slave.slave_step(fake_now);
@@ -851,6 +1043,15 @@ void test_remote_gpio_delivery() {
   bad.mac[0] = 6;
   master.handle_radio(bad, fake_now);
   assert(master.peer_count == 1);
+  network.clear();
+  slave.gpio_events.clear();
+  slave.gpio_sequence = UINT32_MAX;
+  master.peers[0].gpio_sequence = UINT32_MAX;
+  capture_slave_edge(slave, 12, false);
+  slave_tick(slave);
+  assert(slave.gpio_events.size() == 1 && slave.gpio_events.front().sequence == 1);
+  deliver(master, slave, drop);
+  assert(master.peers[0].gpio_sequence == 1 && slave.gpio_events.empty());
   network.clear();
   connected_lighting_drivers::fake_inverted_mask = 0;
 }
@@ -1138,6 +1339,252 @@ void upload_editor(service& s, const pb_msgdesc_t* fields, const void* update, u
 }
 void upload_layout(service& s, const mesh_interop_LayoutUpdate& update, uint32_t id) {
   upload_editor(s, mesh_interop_LayoutUpdate_fields, &update, id);
+}
+void test_two_nodes_restart_in_phase_after_editor_updates() {
+  stored.clear();
+  staged.clear();
+  network.clear();
+  fake_two_nodes = true;
+  service master, first, second;
+  configure_node(master, true);
+  configure_node(first, false);
+  configure_node(second, false);
+  memcpy(second.mac, second_slave_mac, 6);
+  auto config = fixture();
+  config.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  config.effects[0].kind = mesh_interop_MatrixEffect_Kind_RAINBOW;
+  config.effects[0].duration_ms = 0;
+  config.effects[0].period_ms = 4000;
+  config.layout[1] = layout_row(master_mac, mesh_interop_MatrixDriver_DRIVER_1, 0, 1);
+  config.layout[2] = layout_row(second_slave_mac, mesh_interop_MatrixDriver_DRIVER_1, 0, 1);
+  config.layout_count = 3;
+  config.modes_count = 1;
+  config.modes[0].id = 1;
+  strcpy(config.modes[0].name, "Night");
+  struct delayed_frame {
+    uint64_t at;
+    transmission message;
+  };
+  std::vector<delayed_frame> delayed;
+  unsigned frame_number = 0;
+  auto deliver_all = [&] {
+    while (!network.empty()) {
+      auto frame = std::move(network.front());
+      network.pop_front();
+      ++frame_number;
+      if (frame.bytes[5] == w::ACK && frame_number % 11 == 0)
+        continue;
+      delayed.push_back({fake_now + (frame_number % 4) * 10000, std::move(frame)});
+    }
+    for (size_t i = 0; i < delayed.size();) {
+      if (delayed[i].at > fake_now) {
+        ++i;
+        continue;
+      }
+      auto message = std::move(delayed[i].message);
+      delayed.erase(delayed.begin() + i);
+      service* target = nullptr;
+      if (!memcmp(message.mac, slave_mac, 6))
+        target = &first;
+      else if (!memcmp(message.mac, second_slave_mac, 6))
+        target = &second;
+      else if (!memcmp(message.mac, master_mac, 6))
+        target = &master;
+      if (!target)
+        continue; // Unrelated broadcasts are not relevant here.
+      packet incoming{};
+      memcpy(incoming.mac, message.source, 6);
+      incoming.size = message.bytes.size();
+      memcpy(incoming.data, message.bytes.data(), incoming.size);
+      radio_sender = target->mac;
+      target->handle_radio(incoming, fake_now);
+    }
+  };
+  auto run = [&](unsigned count) {
+    for (unsigned i = 0; i < count; ++i) {
+      fake_now += 10000;
+      fake_mesh_master = true;
+      radio_sender = master.mac;
+      master.master_step(fake_now, fake_now);
+      master.transfer_step(fake_now);
+      fake_mesh_master = false;
+      radio_sender = first.mac;
+      first.slave_step(fake_now);
+      radio_sender = second.mac;
+      second.slave_step(fake_now);
+      fake_mesh_master = true;
+      deliver_all();
+      master.playback_step(fake_now);
+      first.playback_step(fake_now);
+      second.playback_step(fake_now);
+    }
+    radio_sender = nullptr;
+  };
+  auto assert_synced = [&] {
+    assert(master.local && first.local && second.local && master.peers[0].ready &&
+           master.peers[1].ready);
+    const auto controller = master.local->snapshot(master.local->definitions(), 0, 0);
+    const auto node1 = first.local->snapshot(first.local->definitions(), 0, 0);
+    const auto node2 = second.local->snapshot(second.local->definitions(), 0, 0);
+    assert(controller.revision == node1.revision && controller.revision == node2.revision);
+    assert(controller.states[0].active && node1.states[0].active && node2.states[0].active);
+    assert(controller.states[0].started_at_us == node1.states[0].started_at_us);
+    assert(controller.states[0].started_at_us == node2.states[0].started_at_us);
+    master.playback_step(fake_now);
+    const auto color = output.shown;
+    first.playback_step(fake_now);
+    assert(output.shown.r == color.r && output.shown.g == color.g && output.shown.b == color.b);
+    second.playback_step(fake_now);
+    assert(output.shown.r == color.r && output.shown.g == color.g && output.shown.b == color.b);
+  };
+  upload(master, config, 840);
+  run(350);
+  assert_synced();
+  auto matrix = make_heap_object<mesh_interop_MatrixUpdate>();
+  assert(matrix);
+  matrix->master_session = master.session;
+  matrix->expected_revision = master.revision;
+  matrix->effects_count = matrix->sources_count = matrix->conditions_count = matrix->entries_count =
+      matrix->modes_count = 1;
+  matrix->effects[0] = config.effects[0];
+  matrix->sources[0] = config.sources[0];
+  matrix->conditions[0] = config.conditions[0];
+  matrix->entries[0] = config.entries[0];
+  matrix->modes[0] = config.modes[0];
+  matrix->active_mode_id = 1;
+  upload_editor(master, mesh_interop_MatrixUpdate_fields, matrix.get(), 841, true);
+  run(350);
+  assert_synced();
+  auto layout = make_heap_object<mesh_interop_LayoutUpdate>();
+  assert(layout);
+  layout->master_session = master.session;
+  layout->expected_revision = master.revision;
+  layout->layout_count = config.layout_count;
+  std::copy_n(config.layout, config.layout_count, layout->layout);
+  upload_layout(master, *layout, 842);
+  run(350);
+  assert_synced();
+  fake_two_nodes = false;
+  fake_mesh_master = true;
+  radio_sender = nullptr;
+  stored.clear();
+  staged.clear();
+  network.clear();
+}
+void test_app_editor_updates_restart_rendered_rainbow_together() {
+  stored.clear();
+  staged.clear();
+  network.clear();
+  service master, slave;
+  configure_node(master, true);
+  configure_node(slave, false);
+  auto config = fixture();
+  config.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  config.effects[0].kind = mesh_interop_MatrixEffect_Kind_RAINBOW;
+  config.effects[0].duration_ms = 0;
+  config.effects[0].period_ms = 4000;
+  config.layout[1] = layout_row(master_mac, mesh_interop_MatrixDriver_DRIVER_1, 0, 1);
+  config.layout_count = 2;
+  config.modes_count = 1;
+  config.modes[0].id = 1;
+  strcpy(config.modes[0].name, "Night");
+  upload(master, config, 830);
+  cycles(master, slave, 250);
+  assert(master.local && slave.local && master.peers[0].ready);
+  auto previous = master.local->snapshot(master.local->definitions(), 0, 0);
+  auto verify = [&] {
+    assert(master.local && slave.local && master.peers[0].ready);
+    const auto controller = master.local->snapshot(master.local->definitions(), 0, 0);
+    const auto node = slave.local->snapshot(slave.local->definitions(), 0, 0);
+    assert(controller.revision == node.revision);
+    assert(controller.states_count == 1 && node.states_count == 1);
+    assert(controller.states[0].active && node.states[0].active);
+    assert(controller.states[0].started_at_us == node.states[0].started_at_us);
+    assert(controller.states[0].started_at_us != previous.states[0].started_at_us);
+    previous = controller;
+    // Both mappings overlap, so their rendered colors must be identical at a
+    // shared master-clock timestamp, not just report matching start times.
+    fake_now += 1370000;
+    master.playback_step(fake_now);
+    const auto controller_color = output.shown;
+    slave.playback_step(fake_now);
+    assert(output.shown.r == controller_color.r && output.shown.g == controller_color.g &&
+           output.shown.b == controller_color.b);
+  };
+  auto matrix = make_heap_object<mesh_interop_MatrixUpdate>();
+  assert(matrix);
+  matrix->master_session = master.session;
+  matrix->expected_revision = master.revision;
+  matrix->effects_count = matrix->sources_count = matrix->conditions_count = matrix->entries_count =
+      matrix->modes_count = 1;
+  matrix->effects[0] = config.effects[0];
+  matrix->sources[0] = config.sources[0];
+  matrix->conditions[0] = config.conditions[0];
+  matrix->entries[0] = config.entries[0];
+  matrix->modes[0] = config.modes[0];
+  matrix->active_mode_id = 1;
+  upload_editor(master, mesh_interop_MatrixUpdate_fields, matrix.get(), 831, true);
+  cycles(master, slave, 300);
+  verify();
+  auto layout = make_heap_object<mesh_interop_LayoutUpdate>();
+  assert(layout);
+  layout->master_session = master.session;
+  layout->expected_revision = master.revision;
+  layout->layout_count = 2;
+  layout->layout[0] = config.layout[0];
+  layout->layout[1] = config.layout[1];
+  upload_layout(master, *layout, 832);
+  cycles(master, slave, 300);
+  verify();
+  stored.clear();
+  staged.clear();
+  network.clear();
+}
+void test_layout_redeployment_recovers_after_node_transfer_loss() {
+  stored.clear();
+  staged.clear();
+  network.clear();
+  service master, slave;
+  configure_node(master, true);
+  configure_node(slave, false);
+  auto config = fixture();
+  config.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  config.effects[0].kind = mesh_interop_MatrixEffect_Kind_RAINBOW;
+  config.effects[0].duration_ms = 0;
+  config.effects[0].period_ms = 4000;
+  config.layout[1] = layout_row(master_mac, mesh_interop_MatrixDriver_DRIVER_1, 0, 1);
+  config.layout_count = 2;
+  upload(master, config, 820);
+  cycles(master, slave, 250);
+  assert(master.local && slave.local && master.peers[0].ready);
+  const auto old = slave.local->snapshot(slave.local->definitions(), 0, 0);
+  auto update = make_heap_object<mesh_interop_LayoutUpdate>();
+  assert(update);
+  update->master_session = master.session;
+  update->expected_revision = master.revision;
+  update->layout_count = 2;
+  update->layout[0] = config.layout[0];
+  update->layout[1] = config.layout[1];
+  update->layout[0].from = 1;
+  update->layout[0].to = 0;
+  upload_layout(master, *update, 821);
+  // Lose transfer acknowledgements long enough for the controller to activate.
+  for (unsigned i = 0; i < 150; ++i)
+    cycles(master, slave, 1, true);
+  assert(master.local->definitions().revision > old.revision);
+  assert(slave.local->definitions().revision == old.revision);
+  reject_definition_allocation = true;
+  cycles(master, slave, 500);
+  reject_definition_allocation = false;
+  assert(master.peers[0].ready);
+  const auto local = master.local->snapshot(master.local->definitions(), 0, 0);
+  const auto remote = slave.local->snapshot(slave.local->definitions(), 0, 0);
+  assert(local.revision == remote.revision && local.states[0].active && remote.states[0].active);
+  assert(local.states[0].started_at_us == remote.states[0].started_at_us);
+  assert(local.states[0].started_at_us != old.states[0].started_at_us);
+  stored.clear();
+  staged.clear();
+  network.clear();
 }
 void test_editor_patch_decoding() {
   auto config = make_heap_object<matrix_config>(fixture());
@@ -1777,13 +2224,13 @@ void test_standby_blanks_and_recovers() {
   assert(!slave.standby && !fake_radio_standby);
   fake_now += 10000;
   slave.slave_step(fake_now);
-  assert(slave.standby && fake_radio_standby && !slave.local);
+  assert(slave.standby && fake_radio_standby && fake_cpu_standby && !slave.local);
   assert(output.shown.r == 0 && output.shown.g == 0 && output.shown.b == 0);
   slave.playback_step(fake_now);
   assert(output.shown.r == 0 && output.shown.g == 0 && output.shown.b == 0);
   fake_last_sync = ++fake_now;
   slave.slave_step(fake_now);
-  assert(!slave.standby && !fake_radio_standby && !slave.local);
+  assert(!slave.standby && !fake_radio_standby && !fake_cpu_standby && !slave.local);
   assert(output.shown.r == 0 && output.shown.g == 0 && output.shown.b == 0);
   fake_mesh_master = true;
   fake_last_sync = 0;
@@ -1791,6 +2238,44 @@ void test_standby_blanks_and_recovers() {
   deliver(master, slave, drop);
   cycles(master, slave, 250);
   assert(slave.local && master.peers[0].ready);
+  stored.clear();
+  staged.clear();
+  network.clear();
+}
+
+void test_controller_fast_restart_reloads_node() {
+  stored.clear();
+  staged.clear();
+  network.clear();
+  service original, slave;
+  configure_node(original, true);
+  configure_node(slave, false);
+  auto c = fixture();
+  c.effects[0].duration_ms = 0;
+  c.sources[0].kind = mesh_interop_MatrixSource_Kind_DEFAULT_STATE;
+  upload(original, c, 207);
+  cycles(original, slave, 250);
+  assert(slave.local && original.peers[0].ready);
+  fake_last_sync = fake_now;
+  fake_now += 2000000; // Controller returns before the node enters standby.
+  service restarted;
+  configure_node(restarted, true);
+  restarted.session = 11;
+  fake_session = 11;
+  restarted.initialize_configuration();
+  fake_last_sync = fake_now;
+  // Simulate a heartbeat arriving after the worker's periodic step but just
+  // before the restarted controller's first queued packet is handled.
+  restarted.master_step(fake_now, fake_now);
+  restarted.transfer_step(fake_now);
+  bool drop = false;
+  deliver(restarted, slave, drop);
+  assert(!slave.standby && !slave.local && slave.session == 11);
+  cycles(restarted, slave, 350);
+  assert(restarted.peers[0].ready && slave.local &&
+         slave.local->definitions().master_session == 11);
+  fake_session = 10;
+  fake_last_sync = 0;
   stored.clear();
   staged.clear();
   network.clear();
@@ -2108,6 +2593,7 @@ void test_missing_provisioning_reports_error() {
   connected_lighting_drivers::fake_status = ESP_OK;
 }
 int main() {
+  matrix::test_reject_allocation = reject_test_allocation;
   matrix_core_tests_main();
   matrix_service::gpio_queue = xQueueCreate(64, sizeof(matrix_service::gpio_event));
   test_animation_preview_distribution();
@@ -2118,6 +2604,9 @@ int main() {
   test_animated_deployment_and_reconnect();
   test_boot_palette_deployment_and_restore();
   test_mode_switch_deployment();
+  test_redeployment_keeps_rainbow_phase_synchronized();
+  test_replacement_snapshot_uses_prepared_player();
+  test_node_definitions_and_recovery_without_maximum_definition_allocation();
   test_gpio_state_snapshot_boot_and_reconnect();
   test_remote_gpio_delivery();
   test_provisioned_gpio_inventory();
@@ -2125,6 +2614,9 @@ int main() {
   test_remote_gpio_time_queues_and_sessions();
   test_car_layout_distribution_and_recovery();
   test_editor_patch_decoding();
+  test_two_nodes_restart_in_phase_after_editor_updates();
+  test_app_editor_updates_restart_rendered_rainbow_together();
+  test_layout_redeployment_recovers_after_node_transfer_loss();
   test_preview_request_with_local_output();
   test_layout_editor_service();
   test_matrix_editor_service();
@@ -2132,6 +2624,7 @@ int main() {
   test_boot_and_default_start_together();
   test_boot_waits_for_first_slave_heartbeat();
   test_standby_blanks_and_recovers();
+  test_controller_fast_restart_reloads_node();
   test_discovery_wakes_node_and_requires_fresh_sync();
   test_six_driver_inventory_and_independent_remote_leds();
   test_mixed_inventory_reports_each_logical_output();

@@ -5,6 +5,9 @@
 #include "../signal_source/source_factory.hpp"
 #include "signal_buffer.hpp"
 #include "memory_stress_test.hpp"
+#ifdef MATRIX_STANDBY_HARDWARE_TEST
+#include "standby_hardware_test.hpp"
+#endif
 #include "default_matrix.hpp"
 #include "../lighting_driver/impl/linear_lighting_driver_view.hpp"
 #include "../connected_lighting_drivers/connected_lighting_drivers.hpp"
@@ -12,6 +15,7 @@
 #include "../global_config/global_config.hpp"
 #include "../master_clock_manager/master_clock_manager.hpp"
 #include "../mesh_interop/mesh_interop.hpp"
+#include "../node_power/node_power.hpp"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -35,6 +39,15 @@
 #include <esp_heap_caps.h>
 #endif
 
+#ifdef MATRIX_STANDBY_HARDWARE_TEST
+// Keep the Xtensa IRAM callback and its literal pool out of inline COMDAT sections.
+esp_err_t IRAM_ATTR standby_hardware_test::sleep_exit(int64_t duration, void*) {
+  if (duration >= 1000)
+    slept_us.fetch_add(uint32_t(duration), std::memory_order_relaxed);
+  return ESP_OK;
+}
+#endif
+
 namespace matrix_service {
 namespace {
 using namespace matrix;
@@ -44,6 +57,14 @@ constexpr uint32_t RECORD_VERSION = 0;
 // Offline nodes must not prevent the rest of the installation from starting.
 constexpr uint64_t STANDBY_TIMEOUT_US = 5000000;
 constexpr uint32_t IDENTIFY_ALL_DRIVERS = UINT32_MAX;
+// Sequence streams are ordered within half of their 32-bit number space.
+constexpr bool sequence_after(uint32_t value, uint32_t previous) {
+  const uint32_t distance = value - previous;
+  return distance != 0 && distance < 0x80000000u;
+}
+constexpr uint32_t next_gpio_sequence(uint32_t value) {
+  return value == UINT32_MAX ? 1 : value + 1;
+}
 // Decode an editor patch directly into the replacement matrix. Keeping a
 // maximum-sized LayoutUpdate/MatrixUpdate alongside it exhausts fragmented RAM
 // even for tiny edits. Nanopb still decodes and bounds every nested message.
@@ -1113,44 +1134,30 @@ public:
     publish_layout(response);
   }
   bool capture_layout(const packet& packet, uint64_t now) {
-    snapshot_is_matrix = false;
-    snapshot_is_active = false;
-    auto layout_snapshot = make_heap_object<mesh_interop_LayoutSnapshot>();
-    if (!layout_snapshot)
-      return false;
-    auto& snapshot = *layout_snapshot;
-    snapshot.master_session = session;
-    snapshot.revision = revision;
-    memcpy(snapshot.master_mac, mac, 6);
     const auto* saved = candidate ? candidate.get() : config.get();
-    if (saved) {
-      snapshot.layout_count = saved->layout_count;
-      snapshot.has_center_index = saved->has_center_index;
-      snapshot.center_index = saved->center_index;
-      std::copy_n(saved->layout.data(), saved->layout_count, snapshot.layout);
-    }
-    snapshot.outputs_count = own_outputs(snapshot.outputs);
+    std::vector<mesh_interop_LayoutOutput> outputs(MAX_SOURCES_PER_NODE);
+    outputs.resize(own_outputs(outputs.data()));
+    uint32_t pending_nodes = 0;
     auto mesh = mesh_interop::instance().get_state();
     for (size_t i = 0; i < mesh.nodes_count; ++i)
       find_peer(mesh.nodes[i].mac);
     for (size_t i = 0; i < peer_count; ++i) {
       const auto& p = peers[i];
       if (!p.catalog_known)
-        ++snapshot.pending_nodes;
+        ++pending_nodes;
       if (p.catalog_known) {
-        for (size_t j = 0; j < p.outputs_count && snapshot.outputs_count < MAX_INVENTORY_SOURCES;
-             ++j) {
-          auto& out = snapshot.outputs[snapshot.outputs_count++];
-          out = p.outputs[j];
+        for (size_t j = 0; j < p.outputs_count && outputs.size() < MAX_INVENTORY_SOURCES; ++j) {
+          outputs.push_back(p.outputs[j]);
+          auto& out = outputs.back();
           out.online = available(p, now);
         }
       } else if (saved) {
         // Retain configured, currently unknown outputs without inventing hardware lengths.
-        for (size_t j = 0;
-             j < saved->layout_count && snapshot.outputs_count < MAX_INVENTORY_SOURCES; ++j) {
+        for (size_t j = 0; j < saved->layout_count && outputs.size() < MAX_INVENTORY_SOURCES; ++j) {
           if (memcmp(saved->layout[j].node_mac, p.mac, 6))
             continue;
-          auto& out = snapshot.outputs[snapshot.outputs_count++];
+          outputs.emplace_back();
+          auto& out = outputs.back();
           memcpy(out.node_mac, p.mac, 6);
           out.driver = saved->layout[j].driver;
           out.online = available(p, now);
@@ -1158,8 +1165,40 @@ public:
         }
       }
     }
-    layout_snapshot_bytes = encode(mesh_interop_LayoutSnapshot_fields, &snapshot, 32768);
-    snapshot_outputs.assign(snapshot.outputs, snapshot.outputs + snapshot.outputs_count);
+    const auto write = [&](pb_ostream_t& stream) {
+      const auto scalar = [&](uint32_t tag, uint64_t value, bool present = false) {
+        return (!value && !present) ||
+               (pb_encode_tag(&stream, PB_WT_VARINT, tag) && pb_encode_varint(&stream, value));
+      };
+      if (!scalar(mesh_interop_LayoutSnapshot_master_session_tag, session) ||
+          !scalar(mesh_interop_LayoutSnapshot_revision_tag, revision))
+        return false;
+      if (saved)
+        for (size_t i = 0; i < saved->layout_count; ++i)
+          if (!pb_encode_tag(&stream, PB_WT_STRING, mesh_interop_LayoutSnapshot_layout_tag) ||
+              !pb_encode_submessage(&stream, mesh_interop_MatrixLayout_fields, &saved->layout[i]))
+            return false;
+      for (const auto& output : outputs)
+        if (!pb_encode_tag(&stream, PB_WT_STRING, mesh_interop_LayoutSnapshot_outputs_tag) ||
+            !pb_encode_submessage(&stream, mesh_interop_LayoutOutput_fields, &output))
+          return false;
+      return scalar(mesh_interop_LayoutSnapshot_pending_nodes_tag, pending_nodes) &&
+             pb_encode_tag(&stream, PB_WT_STRING, mesh_interop_LayoutSnapshot_master_mac_tag) &&
+             pb_encode_string(&stream, mac, 6) &&
+             (!saved || !saved->has_center_index ||
+              scalar(mesh_interop_LayoutSnapshot_center_index_tag, saved->center_index, true));
+    };
+    pb_ostream_t size = PB_OSTREAM_SIZING;
+    if (!write(size) || size.bytes_written > 32768)
+      return false;
+    std::vector<uint8_t> bytes(size.bytes_written);
+    auto stream = pb_ostream_from_buffer(bytes.data(), bytes.size());
+    if (!write(stream))
+      return false;
+    layout_snapshot_bytes = std::move(bytes);
+    snapshot_outputs = std::move(outputs);
+    snapshot_is_matrix = false;
+    snapshot_is_active = false;
     layout_snapshot_id = esp_random();
     if (!layout_snapshot_id)
       layout_snapshot_id = 1;
@@ -1755,23 +1794,22 @@ public:
       return prepare_preview(*message);
     }
     if (inbound_kind == 1) {
-      auto d = make_heap_object<animation_definitions>();
-      if (!d ||
-          !decode(mesh_interop_AnimationDefinitions_fields, d.get(), radio_rx.bytes().data(),
-                  radio_rx.bytes().size()) ||
-          d->master_session != session || d->revision != inbound_revision)
-        return false;
-      if (local && d->revision < local->definitions().revision)
-        return false;
-      if (pending_player && d->revision < pending_player->definitions().revision)
-        return false;
-      auto p = make_heap_object<player>(connected_lighting_drivers::find);
-      if (!p || !p->prepare(*d))
-        return false;
       const auto* existing = pending_player ? pending_player.get() : local.get();
-      if (existing && existing->definitions().revision == d->revision)
-        return existing->definition_bytes() == radio_rx.bytes();
-      if (!prepare_gpio(*d))
+      if (existing && existing->definitions().revision == inbound_revision)
+        return existing->definitions().master_session == session &&
+               existing->definition_bytes() == radio_rx.bytes();
+      auto p = make_heap_object<player>(connected_lighting_drivers::find);
+      if (!p || !p->prepare_encoded(radio_rx.bytes().data(), radio_rx.bytes().size(), session,
+                                    inbound_revision)) {
+        ESP_LOGW("matrix", "Failed to prepare node definitions for revision %llu",
+                 static_cast<unsigned long long>(inbound_revision));
+        return false;
+      }
+      if (local && p->definitions().revision < local->definitions().revision)
+        return false;
+      if (pending_player && p->definitions().revision < pending_player->definitions().revision)
+        return false;
+      if (!prepare_gpio(p->definitions()))
         return false;
       pending_player = std::move(p);
       pending_snapshot.reset();
@@ -1779,27 +1817,56 @@ public:
       return true;
     }
     auto s = make_heap_object<animation_snapshot>();
-    if (!s)
+    if (!s) {
+      ESP_LOGW("matrix", "Failed to allocate node snapshot");
       return false;
+    }
     if (!decode(mesh_interop_AnimationSnapshot_fields, s.get(), radio_rx.bytes().data(),
                 radio_rx.bytes().size()) ||
-        s->master_session != session || s->revision != inbound_revision)
+        s->master_session != session || s->revision != inbound_revision) {
+      ESP_LOGW("matrix", "Invalid node snapshot for revision %llu",
+               static_cast<unsigned long long>(inbound_revision));
       return false;
-    if (local && s->revision == local->definitions().revision && s->sequence < local_sequence)
+    }
+    if (local && s->revision == local->definitions().revision &&
+        sequence_after(local_sequence, s->sequence))
       return false;
     if (pending_snapshot && pending_player &&
-        s->revision == pending_player->definitions().revision && s->sequence < local_sequence)
+        s->revision == pending_player->definitions().revision &&
+        sequence_after(local_sequence, s->sequence))
       return false;
     const auto* source = pending_player ? pending_player.get() : local.get();
-    if (!source || source->definitions().revision != s->revision)
+    if (!source || source->definitions().revision != s->revision) {
+      ESP_LOGW("matrix", "No prepared player for snapshot revision %llu",
+               static_cast<unsigned long long>(s->revision));
       return false;
-    // Prepare alongside the active player: malformed recovery never changes it.
-    auto p = make_heap_object<player>(connected_lighting_drivers::find);
-    if (!p || !p->prepare(*source) || !p->restore(*s))
-      return false;
+    }
+    if (pending_player) {
+      // The replacement is not rendering yet. restore validates the entire
+      // snapshot before mutating it, so no additional player or maximum-size
+      // definitions buffer is needed while the old revision remains active.
+      if (!pending_player->restore(*s))
+        return false;
+    } else {
+      // Recovery of the active revision still needs a separate staged player.
+      auto p = make_heap_object<player>(connected_lighting_drivers::find);
+      if (!p || !p->prepare(*source) || !p->restore(*s))
+        return false;
+      pending_player = std::move(p);
+    }
     if (local && !pending_snapshot && s->revision != local->definitions().revision)
       previous_sequence = local_sequence;
-    pending_player = std::move(p);
+    ESP_LOGI("matrix", "Staged snapshot revision %llu, activation %llu, sequence %u",
+             static_cast<unsigned long long>(s->revision),
+             static_cast<unsigned long long>(s->activate_at_us), unsigned(s->sequence));
+    for (size_t i = 0; i < s->states_count; ++i)
+      if (s->states[i].active)
+        ESP_LOGI("matrix", "Snapshot entry %u active since %llu", unsigned(s->states[i].entry_id),
+                 static_cast<unsigned long long>(s->states[i].started_at_us));
+    for (size_t i = 0; i < s->pending_count; ++i)
+      ESP_LOGI("matrix", "Snapshot entry %u %s at %llu", unsigned(s->pending[i].entry_id),
+               s->pending[i].stop ? "stop" : "start",
+               static_cast<unsigned long long>(s->pending[i].effective_at_us));
     local_sequence = s->sequence;
     pending_snapshot = std::move(s);
     return true;
@@ -1898,8 +1965,8 @@ public:
     if (!accept_gpio_stream(p, stream))
       return;
     bool ok = true;
-    if (sequence > p.gpio_sequence) {
-      if (sequence != p.gpio_sequence + 1) {
+    if (sequence_after(sequence, p.gpio_sequence)) {
+      if (sequence != next_gpio_sequence(p.gpio_sequence)) {
         p.gpio_degraded = true;
         error("Slave GPIO events were lost");
         p.gpio_known = 0;
@@ -1937,6 +2004,15 @@ public:
   void handle_radio(const packet& packet, uint64_t now) {
     if (!w::valid(packet.data, packet.size))
       return;
+    // A heartbeat can change the clock session after the worker's last
+    // slave_step but before it handles this packet. Reset the old playback
+    // first, so the new controller's first transfer is not rejected as stale.
+    if (!master && master_clock_manager::instance().is_synchronized() &&
+        master_clock_manager::instance().session() != session) {
+      slave_step(now);
+      if (standby || discovering || waiting_for_discovery_sync)
+        return;
+    }
     const auto type = static_cast<w::type>(packet.data[5]);
     const auto* b = packet.data + w::HEADER_SIZE;
     const size_t n = packet.size - w::HEADER_SIZE;
@@ -2062,7 +2138,8 @@ public:
         }
         p.seen = now;
         const auto running_revision = ledger ? ledger->definitions().revision : revision;
-        if (p.ready && (w::get(b + 8, 8) != running_revision || w::get(b + 16, 4) > p.sequence ||
+        if (p.ready && (w::get(b + 8, 8) != running_revision ||
+                        sequence_after(w::get(b + 16, 4), p.sequence) ||
                         (p.commands.empty() && w::get(b + 16, 4) != p.sequence))) {
           p.ready = false;
           p.definitions = false;
@@ -2174,7 +2251,7 @@ public:
       auto& sequence = previous ? previous_sequence : local_sequence;
       if (c.sequence == sequence + 1 && p->enqueue(c))
         ++sequence;
-      else if (c.sequence > sequence) {
+      else if (sequence_after(c.sequence, sequence)) {
         send(packet.mac, w::SNAPSHOT_REQUEST, {});
         return;
       }
@@ -2206,6 +2283,11 @@ public:
         entry = &config->entries[i];
     if (!entry)
       return false;
+    if (!previous && (command.effective_at_us == s.activate_at || config->factory_default))
+      ESP_LOGI("matrix", "Revision %llu entry %u %s at %llu",
+               static_cast<unsigned long long>(command.revision), unsigned(command.entry_id),
+               command.stop ? "stop" : "start",
+               static_cast<unsigned long long>(command.effective_at_us));
     for (size_t j = 0; j < config->layout_count; ++j) {
       auto& target = config->layout[j];
       bool handled = false;
@@ -2236,7 +2318,7 @@ public:
         }
         if (!p.ready && !p.snapshotting)
           continue;
-        if (p.commands.size() == 64 || p.sequence == UINT32_MAX) {
+        if (p.commands.size() == 64) {
           p.ready = false;
           p.snapshotting = false;
           p.commands.clear();
@@ -2285,6 +2367,9 @@ public:
     // Reserve a shared epoch far enough ahead to transfer initial snapshots.
     activate_at = now + LEAD_US + peer_count * 500000;
     pending_snapshot->activate_at_us = activate_at;
+    ESP_LOGI("matrix", "Scheduled revision %llu activation at %llu",
+             static_cast<unsigned long long>(revision),
+             static_cast<unsigned long long>(activate_at));
     const bool mode_switched =
         retiring_config && retiring_config->active_mode_id != config->active_mode_id;
     rules.set_gpio_lookup(lookup_gpio, this);
@@ -2331,8 +2416,9 @@ public:
         else
           local_gpio_high &= ~(1ULL << e.pin);
         evaluate_gpio(mac, e, d.revision, clock);
-      } else if (gpio_events.size() < 64 && gpio_sequence != UINT32_MAX) {
-        gpio_events.push_back({e, d.revision, ++gpio_sequence});
+      } else if (gpio_events.size() < 64) {
+        gpio_sequence = next_gpio_sequence(gpio_sequence);
+        gpio_events.push_back({e, d.revision, gpio_sequence});
       } else {
         gpio_degraded = true;
         last_hello = 0;
@@ -2451,13 +2537,13 @@ public:
             std::none_of(candidate->layout.begin(), candidate->layout.end(),
                          [&](const auto& row) { return !memcmp(row.node_mac, p.mac, 6); }))
           continue;
-        auto d = make_definitions(*candidate, p.mac, session, revision);
-        if (!d) {
+        auto bytes = encode_definitions(*candidate, p.mac, session, revision);
+        if (bytes.empty()) {
           p.attempted = true;
-          error("Unable to allocate node definitions");
+          error("Unable to encode node definitions");
           continue;
         }
-        begin_transfer(i, 1, encode(mesh_interop_AnimationDefinitions_fields, d.get()));
+        begin_transfer(i, 1, std::move(bytes));
         started = true;
         break;
       }
@@ -2538,15 +2624,15 @@ public:
         }
         if (!deployment && !p.ready && !p.snapshotting && tx.peer_index < 0 &&
             now - p.last_recover >= 1000000) {
-          auto d = make_definitions(*config, p.mac, session, revision);
-          if (!d) {
-            p.last_recover = now;
-            error("Unable to allocate node definitions");
-            continue;
-          }
-          if (!p.definitions)
-            begin_transfer(i, 1, encode(mesh_interop_AnimationDefinitions_fields, d.get()));
-          else {
+          if (!p.definitions) {
+            auto bytes = encode_definitions(*config, p.mac, session, revision);
+            if (bytes.empty()) {
+              p.last_recover = now;
+              error("Unable to encode node definitions");
+              continue;
+            }
+            begin_transfer(i, 1, std::move(bytes));
+          } else {
             p.commands.clear();
             p.retries = 0;
             p.last_retry = 0;
@@ -2556,7 +2642,8 @@ public:
               error("Unable to allocate recovery snapshot");
               continue;
             }
-            *snapshot = ledger->snapshot(*d, p.sequence, activate_at);
+            const playback_definitions d(*config, p.mac, session, revision);
+            *snapshot = ledger->snapshot(d, p.sequence, activate_at);
             begin_transfer(i, 2, encode(mesh_interop_AnimationSnapshot_fields, snapshot.get()));
           }
         }
@@ -2603,6 +2690,13 @@ public:
     const auto last_sync = uint64_t(clock.last_sync_at());
     const auto mesh = mesh_interop::instance().get_state();
     if (mesh.is_discovery_mode) {
+      if (standby) {
+        const auto err = node_power::set_standby(false);
+        if (err != ESP_OK) {
+          ESP_LOGW("matrix", "Unable to resume outputs for discovery: %s", esp_err_to_name(err));
+          return;
+        }
+      }
       if (!discovering) {
         reset_slave_playback();
         discovery_last_sync = last_sync;
@@ -2646,13 +2740,21 @@ public:
       ESP_LOGI("matrix", "Controller timed out; outputs off and node in standby");
     }
     if (standby) {
+      const auto sleep_err = node_power::set_standby(true);
+      if (sleep_err != ESP_OK)
+        ESP_LOGW("matrix", "Unable to enable CPU standby: %s", esp_err_to_name(sleep_err));
       gpio_event ignored;
       while (xQueueReceive(gpio_queue, &ignored, 0) == pdTRUE) {
       }
       if (!last_sync || last_sync <= standby_last_sync || now < last_sync ||
           now - last_sync >= STANDBY_TIMEOUT_US)
         return;
-      auto err = mesh_interop::instance().set_standby_radio(false);
+      auto err = node_power::set_standby(false);
+      if (err != ESP_OK) {
+        ESP_LOGW("matrix", "Unable to resume outputs: %s", esp_err_to_name(err));
+        return;
+      }
+      err = mesh_interop::instance().set_standby_radio(false);
       if (err != ESP_OK) {
         ESP_LOGW("matrix", "Unable to wake radio: %s", esp_err_to_name(err));
         return;
@@ -2821,6 +2923,9 @@ public:
 #endif
       if (!master)
         slave_step(now);
+#ifdef MATRIX_STANDBY_HARDWARE_TEST
+      standby_hardware_test::step(*this, now);
+#endif
       packet p;
       for (unsigned i = 0; i < 16 && xQueueReceive(priority_queue, &p, 0) == pdTRUE; ++i)
         if (!standby && !discovering && !waiting_for_discovery_sync)
@@ -2879,7 +2984,9 @@ public:
       // would make a simultaneous multi-layer trigger miss its 100 ms lead.
       const TickType_t current = xTaskGetTickCount();
       const int32_t remaining = static_cast<int32_t>(next_frame - current);
-      ulTaskNotifyTake(pdTRUE, remaining > 0 ? remaining : 0);
+      // No rendering is scheduled in standby. Let both cores become idle long
+      // enough for automatic light sleep; mesh control frames notify us early.
+      ulTaskNotifyTake(pdTRUE, standby ? pdMS_TO_TICKS(200) : (remaining > 0 ? remaining : 0));
     }
   }
   [[gnu::noinline]] void playback_step(uint64_t clock) {
@@ -2888,6 +2995,7 @@ public:
     signal_values.retain(local ? local->definitions().revision : 0,
                          pending_player ? pending_player->definitions().revision : 0);
     if (pending_snapshot && pending_player && clock >= pending_snapshot->activate_at_us) {
+      [[maybe_unused]] const auto scheduled_at = pending_snapshot->activate_at_us;
       if (local)
         local->blank();
       local = std::move(pending_player);
@@ -2903,7 +3011,9 @@ public:
       cleanup_gpio();
       if (master)
         state.stage = STAGE_ACTIVE;
-      ESP_LOGI("matrix", "Activated revision %llu", static_cast<unsigned long long>(revision));
+      ESP_LOGI("matrix", "Activated revision %llu at %llu (scheduled %llu)",
+               static_cast<unsigned long long>(revision), static_cast<unsigned long long>(clock),
+               static_cast<unsigned long long>(scheduled_at));
       log_memory();
     }
     const uint64_t now = esp_timer_get_time();
@@ -3067,6 +3177,10 @@ bool upload(uint16_t connection, const uint8_t* data, size_t size) {
   if (queued && worker_task)
     xTaskNotifyGive(worker_task);
   return queued;
+}
+void wake() {
+  if (worker_task)
+    xTaskNotifyGive(worker_task);
 }
 void disconnect(uint16_t) {
   ++ble_generation;
