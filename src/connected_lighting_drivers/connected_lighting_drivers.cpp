@@ -17,6 +17,36 @@ using namespace hardware_config;
 std::array<std::unique_ptr<rgb_lighting_driver>, MAX_DRIVERS> drivers;
 configuration wiring;
 esp_err_t initialization_status = ESP_ERR_INVALID_STATE;
+bool peripheral_power_configured = false;
+bool peripheral_power_enabled = false;
+bool peripheral_power_held = false;
+
+esp_err_t init_peripheral_power() {
+  peripheral_power_configured = false;
+  peripheral_power_enabled = false;
+  peripheral_power_held = false;
+  if (wiring.peripheral_power_pin == NO_PIN)
+    return ESP_OK;
+  const auto pin = static_cast<gpio_num_t>(wiring.peripheral_power_pin);
+  // Preload the inactive latch before enabling output, including active-low
+  // switches. Release any hold retained across a previous sleep/reset only
+  // after configuring that inactive state.
+  auto err = gpio_set_level(pin, !wiring.peripheral_power_active_high);
+  gpio_config_t cfg{};
+  cfg.pin_bit_mask = uint64_t(1) << wiring.peripheral_power_pin;
+  cfg.mode = GPIO_MODE_OUTPUT;
+  cfg.intr_type = GPIO_INTR_DISABLE;
+  cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+  cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+  if (err == ESP_OK)
+    err = gpio_config(&cfg);
+  if (err == ESP_OK)
+    err = gpio_hold_dis(pin);
+  if (err != ESP_OK)
+    return err;
+  peripheral_power_configured = true;
+  return connected_lighting_drivers::set_peripheral_power(true);
+}
 
 esp_err_t read_wiring(configuration& config) {
   const auto* partition = esp_partition_find_first(
@@ -43,6 +73,9 @@ esp_err_t init_registered_drivers() {
   if (err != ESP_OK)
     return err;
   wiring = config;
+  err = init_peripheral_power();
+  if (err != ESP_OK)
+    return err;
   size_t strips = 0;
   for (size_t i = 0; i < config.count; ++i)
     strips += config.drivers[i].type == WS2812;
@@ -128,7 +161,36 @@ bool gpio_input(uint32_t pin, uint8_t& pull, bool* inverted) {
   return false;
 }
 uint8_t node_role() { return wiring.role; }
+esp_err_t set_peripheral_power(bool enabled) {
+  if (wiring.peripheral_power_pin == NO_PIN)
+    return ESP_OK;
+  if (!peripheral_power_configured)
+    return ESP_ERR_INVALID_STATE;
+  if (enabled == peripheral_power_enabled && (enabled || peripheral_power_held))
+    return ESP_OK;
+  const auto pin = static_cast<gpio_num_t>(wiring.peripheral_power_pin);
+  if (peripheral_power_held) {
+    const auto err = gpio_hold_dis(pin);
+    if (err != ESP_OK)
+      return err;
+    peripheral_power_held = false;
+  }
+  auto err = gpio_set_level(pin, enabled == wiring.peripheral_power_active_high);
+  if (err != ESP_OK)
+    return err;
+  peripheral_power_enabled = enabled;
+  if (enabled) {
+    // Let the switched 5 V supply settle before clocks/data or rendering resume.
+    vTaskDelay(pdMS_TO_TICKS(10) + 1);
+  } else {
+    err = gpio_hold_en(pin);
+    peripheral_power_held = err == ESP_OK;
+  }
+  return err;
+}
 bool uses_gpio(uint32_t pin) {
+  if (pin == wiring.peripheral_power_pin && wiring.peripheral_power_pin != NO_PIN)
+    return true;
   for (size_t i = 0; i < wiring.count; ++i) {
     const auto& d = wiring.drivers[i];
     if (pin == d.data_pin || (d.type == HC595 && (pin == d.clock_pin || pin == d.latch_pin)))

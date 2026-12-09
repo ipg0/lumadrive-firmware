@@ -13,7 +13,7 @@ constexpr size_t HEADER_SIZE = 16;
 constexpr size_t RECORD_SIZE = 20;
 constexpr size_t GPIO_RECORD_SIZE = 4;
 constexpr size_t MAX_IMAGE_SIZE =
-    HEADER_SIZE + MAX_DRIVERS * RECORD_SIZE + MAX_GPIO_INPUTS * GPIO_RECORD_SIZE + 2;
+    HEADER_SIZE + MAX_DRIVERS * RECORD_SIZE + MAX_GPIO_INPUTS * GPIO_RECORD_SIZE + 4;
 constexpr uint8_t NO_PIN = UINT8_MAX, DEFAULT_DISCOVERY_PIN = 16;
 constexpr uint16_t DEFAULT_DISPLAY_NUMBER = UINT16_MAX;
 constexpr uint8_t WS2812 = 1, HC595 = 2;
@@ -43,6 +43,8 @@ struct configuration {
   std::array<gpio_input_config, MAX_GPIO_INPUTS> gpios{};
   uint8_t role = NODE_UNCONFIGURED;
   uint8_t discovery_pin = DEFAULT_DISCOVERY_PIN; // Active-low at boot; NO_PIN disables the button.
+  uint8_t peripheral_power_pin = NO_PIN; // Optional enable for the switched peripheral supply.
+  bool peripheral_power_active_high = true;
 };
 
 inline uint32_t get(const uint8_t* p, size_t n) {
@@ -104,6 +106,12 @@ inline bool validate(const configuration& config) {
       return false;
     pins |= uint64_t(1) << config.discovery_pin;
   }
+  if (config.peripheral_power_pin != NO_PIN) {
+    if (!output_pin(config.peripheral_power_pin) ||
+        (pins & (uint64_t(1) << config.peripheral_power_pin)))
+      return false;
+    pins |= uint64_t(1) << config.peripheral_power_pin;
+  }
   for (size_t i = 0; i < config.count; ++i) {
     const auto& d = config.drivers[i];
     if (!d.id || d.id > MAX_DRIVERS || (ids & (1u << d.id)))
@@ -158,7 +166,7 @@ inline size_t encode(const configuration& config, uint8_t* out, size_t capacity)
   if (!validate(config))
     return 0;
   const size_t size =
-      HEADER_SIZE + config.count * RECORD_SIZE + config.gpio_count * GPIO_RECORD_SIZE + 2;
+      HEADER_SIZE + config.count * RECORD_SIZE + config.gpio_count * GPIO_RECORD_SIZE + 4;
   if (capacity < size)
     return 0;
   for (size_t i = 0; i < size; ++i)
@@ -167,7 +175,7 @@ inline size_t encode(const configuration& config, uint8_t* out, size_t capacity)
   out[1] = 'D';
   out[2] = 'R';
   out[3] = 'V';
-  put(out + 4, 5, 2);
+  put(out + 4, 6, 2);
   out[6] = config.count;
   out[7] = config.gpio_count;
   put(out + 8, size, 4);
@@ -196,8 +204,10 @@ inline size_t encode(const configuration& config, uint8_t* out, size_t capacity)
     p[1] = config.gpios[i].pull | (config.gpios[i].inverted ? 0x80 : 0);
     put(p + 2, config.gpios[i].display_number, 2);
   }
-  out[size - 2] = config.role;
-  out[size - 1] = config.discovery_pin;
+  out[size - 4] = config.role;
+  out[size - 3] = config.discovery_pin;
+  out[size - 2] = config.peripheral_power_pin;
+  out[size - 1] = config.peripheral_power_active_high ? 1 : 0;
   put(out + 12, image_checksum(out, size), 4);
   return size;
 }
@@ -205,10 +215,10 @@ inline bool decode(const uint8_t* data, size_t size, configuration& result) {
   const auto version = size >= HEADER_SIZE ? get(data + 4, 2) : 0;
   const size_t gpio_count = size >= HEADER_SIZE ? data[7] : 0;
   const size_t gpio_record_size = version == 4 ? 2 : GPIO_RECORD_SIZE;
-  const size_t trailer_size = version == 4 ? 1 : 2;
+  const size_t trailer_size = version == 4 ? 1 : version == 5 ? 2 : 4;
   if (size < HEADER_SIZE || data[0] != 'L' || data[1] != 'D' || data[2] != 'R' || data[3] != 'V' ||
-      (version != 4 && version != 5) || data[6] > MAX_DRIVERS || gpio_count > MAX_GPIO_INPUTS ||
-      get(data + 8, 4) != size ||
+      (version != 4 && version != 5 && version != 6) || data[6] > MAX_DRIVERS ||
+      gpio_count > MAX_GPIO_INPUTS || get(data + 8, 4) != size ||
       size != HEADER_SIZE + data[6] * RECORD_SIZE + gpio_count * gpio_record_size + trailer_size ||
       get(data + 12, 4) != image_checksum(data, size))
     return false;
@@ -236,12 +246,18 @@ inline bool decode(const uint8_t* data, size_t size, configuration& result) {
     if ((p[1] & 0x7f) > PULL_DOWN)
       return false;
     parsed.gpios[i] = {p[0], uint8_t(p[1] & 0x7f), bool(p[1] & 0x80)};
-    if (version == 5)
+    if (version >= 5)
       parsed.gpios[i].display_number = get(p + 2, 2);
   }
   parsed.role = data[size - trailer_size];
-  if (version == 5)
-    parsed.discovery_pin = data[size - 1];
+  if (version >= 5)
+    parsed.discovery_pin = data[size - trailer_size + 1];
+  if (version == 6) {
+    if (data[size - 1] > 1)
+      return false;
+    parsed.peripheral_power_pin = data[size - 2];
+    parsed.peripheral_power_active_high = data[size - 1] != 0;
+  }
   if (parsed.role != NODE_MASTER && parsed.role != NODE_SLAVE)
     return false;
   if (!validate(parsed))

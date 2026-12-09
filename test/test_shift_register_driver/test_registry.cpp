@@ -26,6 +26,14 @@ std::array<gpio_config_t, 40> gpio_configs{};
 std::array<uint8_t, hardware_config::MAX_IMAGE_SIZE> partition_bytes{};
 esp_partition_t partition{partition_bytes.size()};
 bool partition_present = true;
+uint8_t power_pin = hardware_config::NO_PIN;
+bool power_active_high = true, power_held = false;
+bool reject_power_write = false, reject_hold = false, reject_unhold = false;
+std::array<uint32_t, 40> gpio_levels{};
+unsigned power_writes = 0, power_delays = 0, hold_calls = 0;
+bool peripheral_powered() {
+  return power_pin == hardware_config::NO_PIN || gpio_levels[power_pin] == power_active_high;
+}
 } // namespace
 const esp_partition_t* esp_partition_find_first(esp_partition_type_t, esp_partition_subtype_t,
                                                 const char* name) {
@@ -54,6 +62,7 @@ esp_err_t rmt_del_channel(rmt_channel_handle_t handle) {
   return ESP_OK;
 }
 esp_err_t rmt_enable(rmt_channel_handle_t channel) {
+  assert(peripheral_powered());
   if (reject_resume)
     return ESP_ERR_NO_MEM;
   auto* s = static_cast<strip*>(channel);
@@ -84,6 +93,7 @@ esp_err_t esp_pm_lock_acquire(esp_pm_lock_handle_t) {
 }
 esp_err_t esp_pm_lock_release(esp_pm_lock_handle_t) {
   assert(cpu_locks == 1);
+  assert(power_pin == hardware_config::NO_PIN || (!peripheral_powered() && power_held));
   --cpu_locks;
   return ESP_OK;
 }
@@ -113,6 +123,7 @@ esp_err_t rmt_del_encoder(rmt_encoder_handle_t handle) {
 esp_err_t rmt_transmit(rmt_channel_handle_t channel, rmt_encoder_handle_t handle, const void* data,
                        size_t size, const rmt_transmit_config_t* config) {
   assert(config->flags.queue_nonblocking);
+  assert(peripheral_powered());
   if (reject_transmit)
     return ESP_ERR_INVALID_STATE;
   const auto* bytes = static_cast<const uint8_t*>(data);
@@ -158,12 +169,45 @@ esp_err_t rmt_transmit(rmt_channel_handle_t channel, rmt_encoder_handle_t handle
   return ESP_OK;
 }
 esp_err_t gpio_config(const gpio_config_t* config) {
+  if (power_pin != hardware_config::NO_PIN && (config->pin_bit_mask & (uint64_t(1) << power_pin)))
+    assert(!peripheral_powered()); // Inactive level is preloaded before output enable.
   for (size_t i = 0; i < gpio_configs.size(); ++i)
     if (config->pin_bit_mask & (uint64_t(1) << i))
       gpio_configs[i] = *config;
   return ESP_OK;
 }
-esp_err_t gpio_set_level(gpio_num_t, uint32_t) { return ESP_OK; }
+esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level) {
+  if (pin == power_pin) {
+    ++power_writes;
+    if (reject_power_write)
+      return ESP_ERR_NO_MEM;
+    assert(!power_held || level == gpio_levels[pin]); // Boot may preload the retained off level.
+    if (level != power_active_high)
+      assert(!rmt_enabled); // Never cut supply before the outputs stop.
+  }
+  gpio_levels[pin] = level;
+  return ESP_OK;
+}
+esp_err_t gpio_hold_en(gpio_num_t pin) {
+  assert(pin == power_pin && !peripheral_powered());
+  ++hold_calls;
+  if (reject_hold)
+    return ESP_ERR_NO_MEM;
+  power_held = true;
+  return ESP_OK;
+}
+esp_err_t gpio_hold_dis(gpio_num_t pin) {
+  assert(pin == power_pin);
+  ++hold_calls;
+  if (reject_unhold)
+    return ESP_ERR_NO_MEM;
+  power_held = false;
+  return ESP_OK;
+}
+void vTaskDelay(unsigned ticks) {
+  assert(ticks == pdMS_TO_TICKS(10) + 1 && peripheral_powered());
+  ++power_delays;
+}
 esp_err_t gptimer_new_timer(const gptimer_config_t*, gptimer_handle_t* handle) {
   *handle = reinterpret_cast<void*>(1);
   return ESP_OK;
@@ -180,7 +224,10 @@ esp_err_t gptimer_get_raw_count(gptimer_handle_t, uint64_t* count) {
   return ESP_OK;
 }
 esp_err_t gptimer_enable(gptimer_handle_t) { return ESP_OK; }
-esp_err_t gptimer_start(gptimer_handle_t) { return ESP_OK; }
+esp_err_t gptimer_start(gptimer_handle_t) {
+  assert(peripheral_powered());
+  return ESP_OK;
+}
 esp_err_t gptimer_stop(gptimer_handle_t) { return ESP_OK; }
 esp_err_t gptimer_disable(gptimer_handle_t) { return ESP_OK; }
 esp_err_t gptimer_del_timer(gptimer_handle_t) { return ESP_OK; }
@@ -201,10 +248,14 @@ int main() {
                        .leds = {{{0, 1, 2, false}, {}}}};
   config.gpio_count = 2;
   config.discovery_pin = 4;
+  config.peripheral_power_pin = power_pin = 27;
+  config.peripheral_power_active_high = power_active_high = false;
   config.gpios[0] = {12, PULL_UP, false, 1};
   config.gpios[1] = {13, PULL_DOWN};
   assert(encode(config, partition_bytes.data(), partition_bytes.size()));
   assert(init_registered_drivers() == ESP_OK);
+  assert(peripheral_powered() && !power_held && power_delays == 1);
+  assert(connected_lighting_drivers::uses_gpio(power_pin));
   assert(connected_lighting_drivers::node_role() == NODE_MASTER);
   assert(connected_lighting_drivers::discovery_pin() == 4);
   assert(connected_lighting_drivers::gpio_display_number(12) == 1);
@@ -271,19 +322,41 @@ int main() {
     assert(last_pixels[0] == 110u * 100 / 255); // Existing pixels survive growth.
   }
   assert(node_power::init(true) == ESP_OK && cpu_locks == 0); // Masters keep existing policy.
+  reject_power_write = true;
+  assert(node_power::set_standby(true) == ESP_ERR_NO_MEM && !node_power::standby_allowed());
+  assert(peripheral_powered());
+  reject_power_write = false;
+  assert(node_power::set_standby(true) == ESP_OK && !peripheral_powered() && power_held);
+  assert(node_power::set_standby(false) == ESP_OK && peripheral_powered() && !power_held);
+  assert(cpu_locks == 0); // Logical power control also works without slave DFS/light sleep.
   assert(node_power::init(false) == ESP_OK && cpu_locks == 1);
+  assert(node_power::init(false) == ESP_ERR_INVALID_STATE && cpu_locks == 1);
   reject_suspend = true;
   assert(node_power::set_standby(true) == ESP_ERR_NO_MEM && cpu_locks == 1);
+  assert(peripheral_powered() && !power_held);
   reject_suspend = false;
+  reject_hold = true;
+  assert(node_power::set_standby(true) == ESP_ERR_NO_MEM && cpu_locks == 1);
+  assert(!peripheral_powered() && !node_power::standby_allowed());
+  reject_hold = false;
   assert(node_power::set_standby(true) == ESP_OK && node_power::standby_allowed());
   assert(cpu_locks == 0 && rmt_enabled == 0 && allocations.size() == initial_allocations);
   assert(led_strip_driver->show() == ESP_ERR_INVALID_STATE);
   for (auto pixel : last_pixels)
     assert(pixel == 0);
   assert(node_power::set_standby(true) == ESP_OK && cpu_locks == 0);
+  const auto repeated_writes = power_writes;
+  assert(node_power::set_standby(true) == ESP_OK && power_writes == repeated_writes);
+  reject_unhold = true;
+  assert(node_power::set_standby(false) == ESP_ERR_NO_MEM && power_held && !peripheral_powered());
+  reject_unhold = false;
+  reject_power_write = true;
+  assert(node_power::set_standby(false) == ESP_ERR_NO_MEM && !peripheral_powered());
+  reject_power_write = false;
   reject_resume = true;
   assert(node_power::set_standby(false) == ESP_ERR_NO_MEM && cpu_locks == 1);
   assert(!node_power::standby_allowed());
+  assert(peripheral_powered() && !power_held);
   reject_resume = false;
   assert(node_power::set_standby(false) == ESP_OK && cpu_locks == 1 && rmt_enabled == 1);
   assert(node_power::set_standby(false) == ESP_OK && cpu_locks == 1);
@@ -295,6 +368,7 @@ int main() {
     }
   const int pins[] = {19, 21, 22, 25, 26, 27};
   config = {};
+  power_pin = hardware_config::NO_PIN;
   config.count = 6;
   config.role = NODE_SLAVE;
   for (size_t i = 0; i < config.count; ++i)
@@ -305,6 +379,12 @@ int main() {
   assert(init_registered_drivers() == ESP_OK);
   assert(connected_lighting_drivers::node_role() == NODE_SLAVE);
   assert(rmt_used == 384 && allocations.size() == start + 6);
+  const auto unused_power_writes = power_writes, unused_hold_calls = hold_calls,
+             unused_power_delays = power_delays;
+  assert(node_power::set_standby(true) == ESP_OK);
+  assert(node_power::set_standby(false) == ESP_OK);
+  assert(power_writes == unused_power_writes && hold_calls == unused_hold_calls);
+  assert(power_delays == unused_power_delays);
   for (size_t i = start; i < allocations.size(); ++i)
     assert(allocations[i] == 64);
   for (auto& driver : drivers)
@@ -324,6 +404,25 @@ int main() {
       driver.reset();
     }
   assert(rmt_used == 0);
+  config = {};
+  config.role = NODE_SLAVE;
+  config.peripheral_power_pin = power_pin = 25;
+  config.peripheral_power_active_high = power_active_high = true;
+  assert(encode(config, partition_bytes.data(), partition_bytes.size()));
+  reject_power_write = true;
+  assert(init_registered_drivers() == ESP_ERR_NO_MEM && !peripheral_powered());
+  reject_power_write = false;
+  assert(init_registered_drivers() == ESP_OK && peripheral_powered());
+  const auto before_cycles = power_delays;
+  for (unsigned cycle = 0; cycle < 8; ++cycle) {
+    assert(node_power::set_standby(true) == ESP_OK && !peripheral_powered() && power_held);
+    assert(node_power::set_standby(false) == ESP_OK && peripheral_powered() && !power_held);
+    assert(node_power::set_standby(false) == ESP_OK); // No repeated settle delay while awake.
+  }
+  assert(power_delays == before_cycles + 8);
+  assert(node_power::set_standby(true) == ESP_OK && power_held);
+  assert(init_registered_drivers() == ESP_OK && peripheral_powered() && !power_held);
+  assert(node_power::set_standby(false) == ESP_OK); // Startup releases a retained off hold.
   partition_bytes[16] ^= 1;
   assert(init_registered_drivers() == ESP_ERR_INVALID_ARG && !connected_lighting_drivers::find(1));
   partition_present = false;

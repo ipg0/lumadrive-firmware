@@ -10,13 +10,20 @@ namespace {
 esp_pm_lock_handle_t active_lock = nullptr;
 bool active_lock_held = false;
 bool suspended = false;
+bool initialized = false;
+bool standby_complete = false;
 } // namespace
 
 esp_err_t init(bool master) {
+  if (active_lock || suspended)
+    return ESP_ERR_INVALID_STATE;
+  initialized = false;
   // Keep the master's BLE and lighting timing unchanged. Slave discovery and
   // active playback also retain the full configured CPU clock via this lock.
-  if (master)
+  if (master) {
+    initialized = true;
     return ESP_OK;
+  }
   auto err = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "slave_active", &active_lock);
   if (err != ESP_OK)
     return err;
@@ -36,20 +43,23 @@ esp_err_t init(bool master) {
   }
   ESP_LOGI("node_power", "Slave automatic light sleep enabled during standby; CPU %d/40 MHz",
            CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+  initialized = true;
   return ESP_OK;
 }
 
-bool standby_allowed() { return suspended && !active_lock_held; }
+bool standby_allowed() { return suspended && standby_complete && !active_lock_held; }
 
 esp_err_t set_standby(bool standby) {
-  if (!active_lock)
+  if (!initialized)
     return ESP_ERR_INVALID_STATE;
-  if ((standby && standby_allowed()) || (!standby && !suspended && active_lock_held))
+  if ((standby && standby_allowed()) ||
+      (!standby && !suspended && (!active_lock || active_lock_held)))
     return ESP_OK;
   diagnostics::power(diagnostics::TRANSITIONING, false);
+  standby_complete = false;
   // Acquire before touching peripherals on wake. On a partial failure retain
   // the lock and retry; never allow CPU sleep with partially resumed outputs.
-  if (!active_lock_held) {
+  if (active_lock && !active_lock_held) {
     const auto err = esp_pm_lock_acquire(active_lock);
     if (err != ESP_OK)
       return err;
@@ -57,24 +67,41 @@ esp_err_t set_standby(bool standby) {
   }
   if (standby)
     suspended = true;
+  if (!standby) {
+    const auto err = connected_lighting_drivers::set_peripheral_power(true);
+    if (err != ESP_OK)
+      return err;
+  }
   for (uint32_t id = 1; id <= connected_lighting_drivers::MAX_DRIVERS; ++id) {
     auto* driver = connected_lighting_drivers::find(id);
     if (driver && driver->_is_ready()) {
-      const auto err = driver->set_standby(standby);
+      auto err = driver->set_standby(standby);
+      if (err == ESP_OK && !standby) {
+        // A powered-up strip/register must receive a known dark frame even
+        // while the fresh HELLO/definitions/snapshot are still in flight.
+        err = driver->clear();
+        if (err == ESP_OK)
+          err = driver->show();
+      }
       if (err != ESP_OK)
         return err;
     }
   }
   suspended = standby;
   if (standby) {
-    const auto err = esp_pm_lock_release(active_lock);
+    auto err = connected_lighting_drivers::set_peripheral_power(false);
+    if (err != ESP_OK)
+      return err;
+    if (active_lock)
+      err = esp_pm_lock_release(active_lock);
     if (err != ESP_OK)
       return err;
     active_lock_held = false;
+    standby_complete = true;
   }
-  diagnostics::power(standby ? diagnostics::STANDBY : diagnostics::ACTIVE, standby);
+  diagnostics::power(standby ? diagnostics::STANDBY : diagnostics::ACTIVE, standby && active_lock);
   ESP_LOGI("node_power", "%s",
-           standby ? "Outputs paused; CPU light sleep allowed" : "CPU awake; outputs resumed");
+           standby ? "Outputs paused; peripheral standby enabled" : "CPU awake; outputs resumed");
   return ESP_OK;
 }
 } // namespace node_power

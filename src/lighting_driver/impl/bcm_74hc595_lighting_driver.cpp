@@ -87,6 +87,7 @@ esp_err_t bcm_74hc595_lighting_driver::init() {
 
 esp_err_t bcm_74hc595_lighting_driver::deinit() {
   auto& clock = _scheduler;
+  const bool was_suspended = _standby || clock.suspended;
   if (_ready) {
     portENTER_CRITICAL(&clock.lock);
     for (size_t i = 0; i < clock.count; ++i)
@@ -109,7 +110,8 @@ esp_err_t bcm_74hc595_lighting_driver::deinit() {
       clock.suspended = false;
     }
   }
-  shift_out(all_off_byte());
+  if (!was_suspended)
+    shift_out(all_off_byte());
   return ESP_OK;
 }
 
@@ -138,9 +140,16 @@ esp_err_t bcm_74hc595_lighting_driver::set_standby(bool standby) {
       driver->_pending_frame = false;
       portEXIT_CRITICAL(&driver->_frame_lock);
       driver->shift_out(driver->all_off_byte());
+      // SER must not back-power a register whose 5 V rail is about to be cut.
+      // The latched output remains off; clock and latch already finish low.
+      gpio_set_level(driver->_cfg.ser_pin, 0);
     }
     clock.suspended = true;
   } else {
+    // The switched register supply may have been lost. Restore its latch
+    // before enabling the timer; RAM bit planes alone cannot reset the IC.
+    for (size_t i = 0; i < clock.count; ++i)
+      clock.drivers[i]->shift_out(clock.drivers[i]->all_off_byte());
     ESP_RETURN_ON_ERROR(gptimer_enable(clock.timer), TAG, "enable BCM timer failed");
     uint64_t now = 0;
     auto err = gptimer_get_raw_count(clock.timer, &now);

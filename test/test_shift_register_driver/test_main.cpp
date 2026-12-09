@@ -259,7 +259,10 @@ void test_standby_releases_shared_timer() {
   assert(timer_created && !timer_running && !timer_enabled && latched.back() == 0x07);
   assert(first.show() == ESP_ERR_INVALID_STATE && second.show() == ESP_ERR_INVALID_STATE);
   assert(second.set_standby(true) == ESP_OK); // Shared timer: idempotent for each slot.
+  assert(serial_level == 0);                  // No high data line into the unpowered register.
+  latched.clear(); // Simulate losing the peripheral's output latch when its rail is cut.
   assert(second.set_standby(false) == ESP_OK && timer_running && timer_enabled);
+  assert(latched.size() == 2 && latched[0] == 0x07 && latched[1] == 0x07);
   assert(first.set_standby(false) == ESP_OK && timer_allocations == allocations + 1);
   tick();
   assert(latched.back() == 0x07); // Old lit planes never reappear.
@@ -269,8 +272,10 @@ void test_standby_releases_shared_timer() {
     tick();
   assert(latched[latched.size() - 2] == 0x06);
   first.set_standby(true);
+  const auto standby_latches = latched.size();
   first.deinit();
-  second.deinit(); // No double stop/disable while suspended.
+  second.deinit();                           // No double stop/disable while suspended.
+  assert(latched.size() == standby_latches); // Never clock an unpowered register during deinit.
   assert(!timer_created);
 }
 } // namespace

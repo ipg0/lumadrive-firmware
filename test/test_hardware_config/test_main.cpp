@@ -23,11 +23,12 @@ int main() {
   auto c = fixture();
   std::array<uint8_t, MAX_IMAGE_SIZE> bytes{};
   const auto n = encode(c, bytes.data(), bytes.size());
-  assert(n == HEADER_SIZE + 2 * RECORD_SIZE + 2);
+  assert(n == HEADER_SIZE + 2 * RECORD_SIZE + 4);
   configuration result{};
   assert(decode(bytes.data(), n, result));
   assert(result.count == 2 && result.drivers[0].default_pixels == 60);
   assert(result.role == NODE_MASTER);
+  assert(result.peripheral_power_pin == NO_PIN && result.peripheral_power_active_high);
   assert(result.drivers[1].led_count == 2 && result.drivers[1].leds[1].active_low);
   assert(result.drivers[1].leds[1].blue == 5);
   assert(!decode(bytes.data(), n - 1, result));
@@ -42,15 +43,15 @@ int main() {
   c.gpios[1] = {13, PULL_DOWN};
   c.gpios[2] = {34, PULL_NONE};
   const auto inputs_size = encode(c, bytes.data(), bytes.size());
-  assert(inputs_size == HEADER_SIZE + 2 * RECORD_SIZE + 3 * GPIO_RECORD_SIZE + 2);
+  assert(inputs_size == HEADER_SIZE + 2 * RECORD_SIZE + 3 * GPIO_RECORD_SIZE + 4);
   assert(decode(bytes.data(), inputs_size, result));
   assert(result.gpio_count == 3 && result.gpios[0].pull == PULL_UP &&
          result.gpios[1].pull == PULL_DOWN && result.gpios[2].pin == 34);
   assert(result.gpios[0].inverted && !result.gpios[1].inverted);
-  bytes[inputs_size - 2] = NODE_UNCONFIGURED;
+  bytes[inputs_size - 4] = NODE_UNCONFIGURED;
   put(bytes.data() + 12, image_checksum(bytes.data(), inputs_size), 4);
   assert(!decode(bytes.data(), inputs_size, result));
-  bytes[inputs_size - 2] = NODE_SLAVE;
+  bytes[inputs_size - 4] = NODE_SLAVE;
   put(bytes.data() + 12, image_checksum(bytes.data(), inputs_size), 4);
   assert(decode(bytes.data(), inputs_size, result) && result.role == NODE_SLAVE &&
          result.gpios[0].inverted);
@@ -98,8 +99,8 @@ int main() {
   c = {};
   assert(!encode(c, bytes.data(), bytes.size()));
   c.role = NODE_SLAVE;
-  assert(encode(c, bytes.data(), bytes.size()) == HEADER_SIZE + 2);
-  assert(decode(bytes.data(), HEADER_SIZE + 2, result) && result.count == 0 &&
+  assert(encode(c, bytes.data(), bytes.size()) == HEADER_SIZE + 4);
+  assert(decode(bytes.data(), HEADER_SIZE + 4, result) && result.count == 0 &&
          result.role == NODE_SLAVE);
   c.role = 3;
   assert(!validate(c));
@@ -110,7 +111,7 @@ int main() {
   c.gpios[1] = {16, PULL_DOWN, false, 2}; // Moving discover frees GPIO16.
   c.gpios[2] = {34, PULL_NONE};
   const auto mapped_size = encode(c, bytes.data(), bytes.size());
-  assert(mapped_size && get(bytes.data() + 4, 2) == 5);
+  assert(mapped_size && get(bytes.data() + 4, 2) == 6);
   assert(decode(bytes.data(), mapped_size, result) && result.discovery_pin == 4);
   assert(result.gpios[0].pin == 12 && result.gpios[0].display_number == 1 &&
          result.gpios[0].inverted);
@@ -136,6 +137,34 @@ int main() {
   assert(validate(c));
   c.gpios[1].display_number = 65534;
   assert(validate(c));
+  c.discovery_pin = 4;
+  c.peripheral_power_pin = 25;
+  for (const bool active_high : {false, true}) {
+    c.peripheral_power_active_high = active_high;
+    const auto size = encode(c, bytes.data(), bytes.size());
+    assert(size && decode(bytes.data(), size, result));
+    assert(result.peripheral_power_pin == 25 && result.peripheral_power_active_high == active_high);
+    bytes[size - 1] = 2;
+    put(bytes.data() + 12, image_checksum(bytes.data(), size), 4);
+    assert(!decode(bytes.data(), size, result)); // Reject unknown enable-polarity flags.
+  }
+  for (uint8_t pin : {uint8_t{4}, uint8_t{19}, uint8_t{23}, uint8_t{18}, uint8_t{5}, uint8_t{12},
+                      uint8_t{16}, uint8_t{34}, uint8_t{6}, uint8_t{1}, uint8_t{40}}) {
+    c.peripheral_power_pin = pin;
+    assert(!validate(c)); // Discover, driver/input collisions, input-only and reserved pins.
+  }
+  c.peripheral_power_pin = NO_PIN;
+  assert(validate(c));
+  c.peripheral_power_pin = 25;
+  const auto current_size = encode(c, bytes.data(), bytes.size());
+  // v5 has the same driver/input records but only role/discovery in its trailer.
+  const auto v5_size = current_size - 2;
+  put(bytes.data() + 4, 5, 2);
+  put(bytes.data() + 8, v5_size, 4);
+  put(bytes.data() + 12, image_checksum(bytes.data(), v5_size), 4);
+  assert(decode(bytes.data(), v5_size, result));
+  assert(result.discovery_pin == c.discovery_pin && result.peripheral_power_pin == NO_PIN);
+  assert(result.gpios[1].display_number == 65534);
   // Decode a v4 image with the old two-byte input records and one-byte trailer.
   c = fixture();
   c.gpio_count = 2;
@@ -151,6 +180,7 @@ int main() {
   put(bytes.data() + 8, v4_size, 4);
   put(bytes.data() + 12, image_checksum(bytes.data(), v4_size), 4);
   assert(decode(bytes.data(), v4_size, result) && result.discovery_pin == 16);
+  assert(result.peripheral_power_pin == NO_PIN);
   assert(result.gpios[0].inverted && result.gpios[1].pin == 34);
   assert(result.gpios[0].display_number == DEFAULT_DISPLAY_NUMBER);
   bytes[offset] = 16;

@@ -3,7 +3,8 @@
 
 namespace node_power {
 esp_err_t init(bool master);
-// Called only by the matrix worker, after blanking playback. Wake before rendering.
+// Called only by the matrix worker, after blanking playback. Stops outputs
+// before cutting the optional peripheral rail; restores power before rendering.
 esp_err_t set_standby(bool standby);
 bool standby_allowed();
 } // namespace node_power

@@ -17,5 +17,7 @@ struct gpio_config_t {
   int pull_up_en;
   int intr_type;
 };
-esp_err_t gpio_config(const gpio_config_t *config);
+esp_err_t gpio_config(const gpio_config_t* config);
 esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level);
+esp_err_t gpio_hold_en(gpio_num_t pin);
+esp_err_t gpio_hold_dis(gpio_num_t pin);

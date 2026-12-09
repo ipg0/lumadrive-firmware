@@ -5,8 +5,10 @@
 constexpr hardware_config::configuration make_hardware_configuration() {
   using namespace hardware_config;
   configuration config{};
-  config.role = NODE_MASTER; // Use NODE_SLAVE on slave nodes.
-  config.discovery_pin = 16; // Active-low discover button at boot; NO_PIN disables it.
+  config.role = NODE_MASTER;            // Use NODE_SLAVE on slave nodes.
+  config.discovery_pin = 16;            // Active-low discover button at boot; NO_PIN disables it.
+  config.peripheral_power_pin = NO_PIN; // Optional switched 5 V enable GPIO, e.g. 27.
+  config.peripheral_power_active_high = true; // false: LOW enables the peripheral supply.
   config.count = 1;
   config.drivers[0] = {.id = 1, .type = WS2812, .data_pin = 19, .default_pixels = 60};
   // Example TPIC6B595, with two independent RGB LEDs and common anodes at +12 V:
