@@ -9,13 +9,10 @@ stable because saved layouts reference each node's MAC, driver ID and source ind
 
 ## USB provisioning
 
-The hardware partition has been renamed and requires a **one-time USB flash**
-of the bootloader, partition table and firmware on every node. Existing driver-only
-records do not specify a role and must be replaced with a hardware configuration.
-NVS and PHY retain
-their offsets; do not use `erase_flash` if pairing and saved configuration must be
-preserved. Back up important data before migration. For each node, with the correct
-header and serial port:
+Flash the bootloader, partition table and firmware over USB, then provision each
+node's role and wiring with its configuration header. Do not use `erase_flash`
+if pairing and saved configuration must be preserved. For each node, with the
+correct header and serial port:
 
 ```sh
 pio run -e esp32dev -t upload --upload-port /dev/ttyUSB0
@@ -36,11 +33,11 @@ generate an image without flashing:
 bash provisioning/build_hardware_image.sh /path/to/my_node.hpp /tmp/my_node.bin
 ```
 
-The versioned record is checksummed and validated on the host and device. Invalid
+The configuration image is checksummed and validated on the host and device. Invalid
 or missing records leave lighting and networking disabled and log the error; re-provision
 over USB. A configuration with no drivers or inputs is allowed when its role is set.
 Output pins must be valid ESP32 output GPIOs; flash, serial,
-and the configured discovery button pin are reserved. Duplicate IDs, overlapping pins, invalid RGB
+the configured discovery button and peripheral power enable pins are reserved. Duplicate IDs, overlapping pins, invalid RGB
 bit mappings, and conflicting shared BCM timer periods are rejected. `uses_gpio()`
 derives reserved pins from the loaded registry; the master uses each node's actual
 inventory. The app cannot edit wiring.
@@ -64,7 +61,7 @@ It defaults to `false`.
 ### Discovery button and displayed input numbers
 
 `config.discovery_pin` selects the physical ESP32 input for the active-low
-discover button, sampled at boot. It defaults to 16, preserving existing boards.
+discover button, sampled at boot. It defaults to 16.
 Use `NO_PIN` to disable the physical button; BLE discovery and automatic discovery
 when no pairing is saved continue to work. A button pin cannot overlap drivers or
 trigger inputs. Moving/disabling the button makes GPIO16 available for other uses.
@@ -86,19 +83,70 @@ metadata and does not renumber existing rules. It can be 0–65534; omission (or
 `DEFAULT_DISPLAY_NUMBER`, 65535) displays the physical pin number. Resolved display
 numbers must be unique within a node, including inputs without explicit mappings.
 
-New provisioning images use format v5: driver records remain 20 bytes, GPIO
-records are 4 bytes (`pin`, pull/inversion, little-endian uint16 display number),
-followed by role and discovery pin. CRC covers the entire image. Firmware still
-reads v4 images with two-byte GPIO records, GPIO16 discovery and physical display
-numbers; existing installed configurations do not require re-provisioning. To use
-new fields, update firmware first, then provision v5 over USB. Older firmware
-rejects v5 images. Partition layout and normal OTA contents are unchanged.
+Provisioning images contain 20-byte driver records and 4-byte GPIO
+records (`pin`, pull/inversion, little-endian uint16 display number),
+followed by role, discovery pin, peripheral power enable pin and active-high flag
+(0 or 1). CRC covers the entire image. Change these fields in the node's header
+and re-provision over USB; normal firmware and OTA images do not contain hardware
+configuration.
 
-New master/slave firmware exchanges display numbers in a separate `INPUT_LABELS`
-frame after the unchanged inventory frame. Old peers ignore this extension;
-missing mappings fall back to physical GPIO numbers. Update master, affected
-slaves and the app to see connector numbers throughout the UI. Metadata may take
-the next regular inventory refresh after boot/reconnect; it has no effect on
+### Optional peripheral supply enable
+
+For boards with separate always-on MCU 3.3 V, direct 12 V lighting supply and
+switched 5 V peripheral supply, configure the enable of the **power switch or
+regulator**, not the load itself:
+
+```cpp
+config.peripheral_power_pin = 27; // Physical ESP32 output GPIO; use your board's enable pin.
+config.peripheral_power_active_high = true; // HIGH = supply on, LOW = off.
+// For an active-low enable instead:
+// config.peripheral_power_active_high = false; // LOW = on, HIGH = off.
+// Boards without a switched supply:
+// config.peripheral_power_pin = NO_PIN; // Also the default when omitted.
+```
+
+The optional pin cannot overlap discovery, lighting driver pins or trigger
+inputs. Input-only GPIO34–39, flash and serial pins are rejected. `NO_PIN` causes
+no enable-GPIO access or settling delay.
+The enable does not control the MCU's 3.3 V or the direct 12 V circuit.
+
+Startup preloads the inactive output level before configuring the enable GPIO,
+then turns the peripheral supply on and waits at least 10 ms (rounded to RTOS
+ticks) before initializing drivers. The same wait is applied after each actual
+off-to-on transition, not every frame or repeated wake request.
+
+Standby first blanks/stops all drivers, then disables the supply and holds the
+enable GPIO at its inactive level for automatic light sleep. Wake acquires the
+slave CPU lock, releases the GPIO hold, enables/settles the supply, resumes the
+drivers and sends a dark frame before playback recovery. The 595 driver relatches
+its off value before restarting BCM: its powered-off hardware latch cannot be
+restored from retained RAM alone. SER/clock/latch finish low in standby so those
+outputs do not drive a high level into an unpowered register. Deinitializing an
+already suspended 595 does not clock it again.
+
+GPIO/driver/hold failures return an error and keep slave light sleep blocked
+until a successful retry. An unsuccessful wake never starts rendering; a supply
+that was enabled before a later driver error remains enabled until retry or a
+completed standby transition. The existing worker performs these transitions;
+no new task, queue or pixel buffer is allocated. Power control is available to
+both node roles; automatic heartbeat-loss standby is the existing slave policy.
+
+The firmware cannot establish a GPIO level before ROM/startup executes. The
+board must give the enable a defined inactive reset level and provide a safe
+power-up/output-enable state for the 595, especially while 12 V is already
+present. The software sequence does not establish a hardware guarantee against
+power-up flashes, backfeed or rail ramp behaviour. Those need measurement on the
+board. Deep sleep is not used by this standby implementation.
+
+Host coverage: both enable polarities, no enable pin, pin conflicts,
+repeated sleep/wake, GPIO/hold/driver error retries and 595 latch
+loss/restoration are checked by `test_hardware_config` and
+`test_shift_register_driver`.
+
+Master/slave firmware exchanges display numbers in an `INPUT_LABELS`
+frame after the inventory frame. Missing mappings fall back to physical GPIO
+numbers. Metadata may take the next regular inventory refresh after
+boot/reconnect; it has no effect on
 trigger processing or GPIO identities.
 
 One 595 driver configured with `led_count = 2` exposes two independent layout
