@@ -1037,6 +1037,19 @@ void test_layout_center_distribution() {
   c.layout[1].car_position = mesh_interop_CarPosition_DASH_RIGHT;
   auto d = definitions_for(c, slave_mac, 10, 2);
   assert(d.has_center_index && d.center_index == 11);
+  c.layout[0].car_position = mesh_interop_CarPosition_DASH_FULL;
+  c.layout[1].car_position = mesh_interop_CarPosition_CONSOLE_CONTOUR;
+  assert(!validate(c, master_mac));
+  d = definitions_for(c, slave_mac, 10, 2);
+  assert(d.has_center_index && d.center_index == 5);
+  {
+    auto split = c;
+    split.layout[0].car_position = mesh_interop_CarPosition_CONSOLE_LEFT;
+    split.layout[1].car_position = mesh_interop_CarPosition_CONSOLE_RIGHT;
+    assert(!validate(split, master_mac));
+    split.layout[1].car_position = static_cast<mesh_interop_CarPosition>(23);
+    assert(validate(split, master_mac));
+  }
   c.has_center_index = true;
   c.center_index = 3;
   runtime_config compact(c);
@@ -1047,6 +1060,8 @@ void test_layout_center_distribution() {
   assert(decode(mesh_interop_MatrixConfig_fields, &decoded, compact.encoded().data(),
                 compact.encoded().size()));
   assert(decoded.has_center_index && decoded.center_index == 3);
+  assert(decoded.layout[0].car_position == mesh_interop_CarPosition_DASH_FULL);
+  assert(decoded.layout[1].car_position == mesh_interop_CarPosition_CONSOLE_CONTOUR);
   d = definitions_for(*copy, slave_mac, 10, 2);
   assert(d.has_center_index && d.center_index == 3);
   c.center_index = 31;

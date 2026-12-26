@@ -433,7 +433,7 @@ const char* validate_config(const config_type& c, const uint8_t master_mac[6]) {
     if (m.from == m.to || std::max(m.from, m.to) > 65536)
       return "Invalid layout bounds";
     if (m.car_position < mesh_interop_CarPosition_POSITION_UNSPECIFIED ||
-        m.car_position > mesh_interop_CarPosition_REAR_RIGHT_DOOR)
+        m.car_position > mesh_interop_CarPosition_DASH_FULL)
       return "Unknown car position";
     for (size_t j = 0; j < i; ++j)
       if (!memcmp(m.node_mac, c.layout[j].node_mac, 6) && m.driver == c.layout[j].driver &&
@@ -499,10 +499,16 @@ const char* validate(const runtime_config& c, const uint8_t master_mac[6]) {
 template <typename config_type> uint32_t resolved_center(const config_type& c, uint32_t extent) {
   if (c.has_center_index)
     return c.center_index;
-  bool left = false, right = false;
+  bool left = false, right = false, full = false;
   uint32_t left_edge = 0, right_edge = extent;
+  uint32_t full_low = extent, full_high = 0;
   for (size_t i = 0; i < c.layout_count; ++i) {
     const auto& row = c.layout[i];
+    if (row.car_position == mesh_interop_CarPosition_DASH_FULL) {
+      full = true;
+      full_low = std::min(full_low, std::min(row.from, row.to));
+      full_high = std::max(full_high, std::max(row.from, row.to));
+    }
     if (row.car_position == mesh_interop_CarPosition_DASH_LEFT) {
       left = true;
       left_edge = std::max(left_edge, std::max(row.from, row.to));
@@ -513,6 +519,8 @@ template <typename config_type> uint32_t resolved_center(const config_type& c, u
   }
   if (left && right)
     return (left_edge + right_edge) / 2;
+  if (full)
+    return (full_low + full_high) / 2;
   if (left)
     return left_edge;
   if (right)
